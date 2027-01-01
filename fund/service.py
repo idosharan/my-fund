@@ -1,0 +1,607 @@
+"""Obi-Wan: מתאם את הריצות, המעקב הרציף וההתראות."""
+import json, logging, os, threading, time
+from datetime import datetime, timedelta, timezone
+import numpy as np
+import requests
+from . import engine as E
+from . import providers as P
+from . import research as RS
+from .providers import IL, NY, SourceError
+from .store import now_iso
+
+log = logging.getLogger("fund")
+KIND_HE = {"confirmed": "פריצה מאושרת", "initial": "פריצה ראשונית", "unverified": "מעל הרמה, נפח טרם אומת",
+           "weak": "מעל הרמה, נפח חלש", "near": "לקראת פריצה", "extended": "מתוחה מדי", "no_trend": "פריצה בלי מגמה",
+           "none": "אין פריצה"}
+
+
+def env(k):
+    return (os.environ.get(k) or "").strip()
+
+
+class Service:
+    def __init__(self, store, demo=False):
+        self.s, self.demo = store, demo
+        self.busy = threading.Lock()
+        self.status = ""
+        self.demo_data = P.Demo() if demo else None
+        self.stop = threading.Event()
+        f = store.dir / "pending.json"
+        p = json.loads(f.read_text()) if f.exists() else None
+        self.pending = {**p, "tickers": set(p["tickers"])} if p else None
+
+    # --- מקורות
+    def alpaca(self):
+        return P.Alpaca(env("ALPACA_KEY"), env("ALPACA_SECRET")) if env("ALPACA_KEY") and env("ALPACA_SECRET") else None
+
+    def finnhub(self):
+        return P.Finnhub(env("FINNHUB_KEY")) if env("FINNHUB_KEY") else None
+
+    def eodhd(self):
+        return P.Eodhd(env("EODHD_KEY"), self.s.dir / "cache") if env("EODHD_KEY") else None
+
+    def research_on(self):
+        return not self.demo and bool(env("GITHUB_REPO") and env("GITHUB_TOKEN"))
+
+    def mailbox(self):
+        return None if self.demo else RS.from_env()
+
+    # --- מחקר וצוות אדום על מנוי Claude
+    def known(self, tickers):
+        """מחקר מ-3 הימים האחרונים."""
+        out = {}
+        for r in self.s.q("SELECT ticker,body FROM ai_research WHERE at>datetime('now','-3 days') ORDER BY at"):
+            if r["ticker"] in tickers:
+                out[r["ticker"]] = json.loads(r["body"])
+        return out
+
+    def reports(self):
+        """הסריקה האחרונה, ובדיקת האימות שבאה אחריה."""
+        a, b = self.latest("scan"), self.latest("followup")
+        return [r for r in (a, b if a and b and b["id"] > a["id"] else None) if r and not r.get("failed")]
+
+    def request_research(self):
+        """אחרי ריצה: שולח לתור עד 5 מניות שעוד לא נחקרו. קניות קודם, אחר כך מועמדות."""
+        box = self.mailbox()
+        if not box:
+            return
+        rs, todo = self.reports(), {}
+        for i in [x for r in rs for x in r["buys"]] + [x for r in rs for x in r["watch"]]:
+            if not i.get("ai") and i["sector"] != "תעודת סל":
+                todo.setdefault(i["ticker"], {k: i.get(k) for k in RS.FIELDS})
+        q = {"id": now_iso(), "items": list(todo.values())[:self.s.settings()["ai_max"]]}
+        box.write("queue.json", q)
+        self.pending = {"id": q["id"], "tickers": {x["ticker"] for x in q["items"]}, "since": time.time()} if q["items"] else None
+        (self.s.dir / "pending.json").write_text(json.dumps({**self.pending, "tickers": sorted(self.pending["tickers"])} if self.pending else None))
+
+    def collect_research(self):
+        """קורא תוצאות רק לתור הנוכחי ורק לניירות שביקשנו. מחזיר את הניירות שעודכנו."""
+        p = self.pending
+        if not p or not (box := self.mailbox()):
+            return []
+        if time.time() - p["since"] > 6 * 3600:
+            self.pending = None
+            return []
+        res, _ = box.read("results.json")
+        if not isinstance(res, dict) or res.get("id") != p["id"]:
+            return []
+        found = {}
+        for x in res.get("items") or []:
+            if isinstance(x, dict) and x.get("ticker") in p["tickers"] and (c := RS.clean(x)):
+                found[x["ticker"]] = c
+                self.s.x("INSERT INTO ai_research(at,ticker,body) VALUES(datetime('now'),?,?)", x["ticker"], json.dumps(c, ensure_ascii=False))
+        self.pending = None
+        (self.s.dir / "pending.json").write_text("null")
+        hits = {}
+        for r in self.reports():
+            for i in RS.apply(r, found):
+                hits[i["ticker"]] = i
+                if i.get("rec_id"):
+                    self.s.x("UPDATE recs SET signal=? WHERE id=?", i["signal"], i["rec_id"])
+            self.s.x("UPDATE runs SET report=? WHERE id=?", json.dumps({k: v for k, v in r.items() if k != "id"}, ensure_ascii=False, default=str), r["id"])
+        L = ["Claude סיים לחקור"]
+        for i in hits.values():
+            a = i["ai"]
+            L.append(f"\n{i['ticker']}: {i['signal'] if i.get('rec_id') else 'למעקב'}, עמידות {a['strength']}/10\nבעד: {a['bull']}\nנגד: {a['bear']}\nלבדוק: {a['check']}")
+            self.s.brain_note(i, self.demo)
+        miss = sorted(p["tickers"] - set(found))
+        if miss:
+            L.append("\nלא נחקרו: " + ", ".join(miss))
+        self.notify("\n".join(L) + "\n\nמחקר אוטומטי, לא ייעוץ השקעות.")
+        return list(hits.values())
+
+    def _research_loop(self):
+        while not self.stop.wait(120):
+            try:
+                if self.pending and not self.busy.locked():
+                    self.collect_research()
+            except SourceError as e:
+                log.warning("research: %s", e)
+            except Exception:
+                log.exception("research")
+
+    # --- איסוף לשוק אחד: {ticker: {m, live, rel_vol, info}}, מדד ייחוס, הערות
+    def gather(self, market, now, only=None):
+        st, notes = self.s.settings(), []
+        if self.demo:
+            d = self.demo_data
+            codes = [c for c, i in d.info.items() if i["market"] == market and (only is None or c in only)]
+            ms = {c: E.metrics(d.h[c]) for c in codes}
+            bench = {k: float(np.median([m[k] for m in ms.values()])) for k in ("r3", "r6", "r12")}
+            return ({c: {"m": ms[c], "info": d.info[c], "rel_vol": d.rv[c],
+                         "live": {"price": d.lv[c], "at": now, "source": "דמו"}} for c in codes}, bench, notes)
+        held = [h["ticker"] for h in self.s.q("SELECT ticker FROM holdings WHERE market=?", market)]
+        if market == "US":
+            api = self.alpaca()
+            if not api:
+                raise SourceError("ארה\"ב: חסר מפתח Alpaca")
+            info = {}
+            if only is None:
+                info, notes = P.us_universe(self.s.dir / "cache")
+            info = {**{t: {"sector": x, "name": None} for t, x in P.US_ETFS.items()}, **info}
+            floor = st["min_turnover_usd"]
+        else:
+            api = self.eodhd()
+            if not api:
+                raise SourceError("תל אביב: חסר מפתח EODHD")
+            info, floor = (api.universe(st["min_turnover_ils"]) if only is None else {}), 0
+        if only is not None:  # ריצת אימות: רק הניירות שהיו קרובים לפריצה, בלי למשוך שוב את כל היקום
+            info = {t: {"sector": x["sector"], "name": x["name"]} for t, x in only.items() if x["market"] == market}
+        for t in held:
+            info.setdefault(t, {"sector": None, "name": None})
+        want = list(info)
+        if market == "US" and "SPY" not in want:
+            want.append("SPY")
+        hist, bad = api.daily(want, now)
+        if bad:
+            notes.append(f"{len(bad)} ניירות בלי נתונים: {', '.join(bad[:6])}")
+        ms = {t: m for t, h in hist.items() if (m := E.metrics(h))}
+        if not ms:
+            raise SourceError("לא התקבלה היסטוריית מחירים")
+        newest = max(m["date"] for m in ms.values())
+        if (now.astimezone(IL).date() - newest).days > 6:
+            raise SourceError(f"הנתונים ישנים, הסגירה האחרונה היא מ-{newest}")
+        stale = [t for t, m in ms.items() if m["date"] < newest]
+        if stale:
+            notes.append(f"{len(stale)} ניירות עם נתון ישן הושמטו: {', '.join(stale[:6])}")
+        if market == "US":
+            bench = ms.get("SPY")
+        else:  # אין היסטוריית מדד במנוי הבסיסי, ולכן חציון הניירות הנסחרים
+            bench = {k: float(np.nanmedian([m[k] if m[k] is not None else np.nan for m in ms.values()])) for k in ("r3", "r6", "r12")}
+        ms = {t: m for t, m in ms.items() if t not in stale and (t in held or m["turnover"] >= floor)}
+        try:
+            live = api.live(list(ms), now)
+        except SourceError as e:
+            live = {}
+            notes.append(f"אין מחירים מהיום: {e}")
+        over = [t for t, q in live.items() if t in ms and q["price"] > ms[t]["level"]]
+        if market == "US":
+            try:
+                rv = api.rel_volume(over, now)
+            except SourceError as e:
+                rv = {}
+                notes.append(f"נפח היום לא זמין: {e}")
+        else:
+            rv = {t: api.rel_volume(live[t], ms[t]["avg_vol"]) for t in over}
+        return ({t: {"m": m, "info": info.get(t, {}), "live": live.get(t), "rel_vol": rv.get(t)} for t, m in ms.items()}, bench, notes)
+
+    def fx(self, notes):
+        if self.demo:
+            return 3.5
+        try:
+            return P.usd_ils()
+        except (SourceError, ValueError, TypeError) as e:
+            notes.append(f"אין שער דולר: {e}")
+            return None
+
+    @staticmethod
+    def rate(market, currency, usdils):
+        if market == "TA":
+            return 0.01 if currency == "ILS" else (0.01 / usdils if usdils else None)
+        return 1.0 if currency == "USD" else usdils
+
+    # --- ריצה
+    def run(self, kind="scan", now=None):
+        if not self.busy.acquire(blocking=False):
+            return None
+        try:
+            return self._run(kind, now or datetime.now(timezone.utc))
+        except Exception as e:
+            log.exception("run failed")
+            msg = str(e) if isinstance(e, SourceError) else f"שגיאה פנימית ({type(e).__name__})"
+            rep = {"at": now_iso(), "kind": kind, "demo": self.demo, "failed": msg, "notes": [], "markets": {},
+                   "buys": [], "watch": [], "breakouts": [], "portfolio": [], "rejected": []}
+            rid = self.s.x("INSERT INTO runs(at,kind,demo,report) VALUES(?,?,?,?)", rep["at"], kind, int(self.demo), json.dumps(rep, ensure_ascii=False))
+            self.notify(f"הריצה נכשלה: {msg}")
+            return rid
+        finally:
+            self.status = ""
+            self.busy.release()
+
+    def _run(self, kind, now):
+        st = self.s.settings()
+        notes, items, markets, holds = [], [], {}, {h["ticker"]: h for h in self.s.q("SELECT * FROM holdings")}
+        only = None
+        if kind == "followup":
+            only = {x["ticker"]: x for x in (self.latest("scan") or {}).get("all_near", [])}
+            if not only:
+                return None
+        earnings = {}
+        if not self.demo and self.finnhub():
+            try:
+                earnings = self.finnhub().earnings(now)
+            except SourceError as e:
+                notes.append(f"תאריכי דוחות לא נבדקו: {e}")
+        earn_ok = bool(earnings) or self.demo
+        usdils = self.fx(notes)
+        for mk, he in (("TA", "תל אביב"), ("US", "ארה\"ב")):
+            if only is not None and not any(x["market"] == mk for x in only.values()):
+                continue
+            self.status = f"סורק את {he}"
+            try:
+                data, bench, n = self.gather(mk, now, only)
+                notes += [f"{he}: {x}" for x in n]
+            except SourceError as e:
+                markets[mk] = {"ok": False, "text": str(e)}
+                continue
+            ranks = E.rs_ranks({t: d["m"] for t, d in data.items()}, bench)
+            if only is not None:  # בריצת אימות אין יקום מלא, ולכן הדירוג נלקח מהסריקה הקודמת
+                ranks = {t: x["rs"] for t, x in only.items()}
+            live_n = sum(1 for d in data.values() if d["live"])
+            dates = max(d["m"]["date"] for d in data.values())
+            markets[mk] = {"ok": True, "text": f"{len(data)} ניירות. סגירה אחרונה {dates}. " +
+                           (f"מחירים מהיום ל-{live_n}" if live_n else "אין מחירים מהיום, הניתוח לפי הסגירה")}
+            for t, d in data.items():
+                b = E.breakout(d["m"], d["live"]["price"] if d["live"] else None, d["rel_vol"])
+                items.append(self.item(t, mk, d, b, ranks.get(t, 0), now))
+        if markets and not any(m["ok"] for m in markets.values()):
+            raise SourceError(". ".join(m["text"] for m in markets.values()))
+        by = {i["ticker"]: i for i in items}
+
+        # שווי אחזקות, ירידה מהשיא, חשיפה לסקטור
+        value, sector = {}, {}
+        for t, h in holds.items():
+            r = self.rate(h["market"], st["currency"], usdils)
+            p = by[t]["price"] if t in by else None
+            if p and r:
+                value[t] = p * h["qty"] * r
+                sec = by[t]["sector"]
+                sector[sec] = sector.get(sec, 0) + value[t]
+        dd = 0.0
+        if st["equity"] > 0:
+            self.s.x("INSERT INTO equity_log VALUES(?,?,?)", now_iso(), int(self.demo), st["equity"])
+            peak = self.s.q("SELECT MAX(equity) p FROM equity_log WHERE demo=?", int(self.demo))[0]["p"]
+            dd = max(0.0, 1 - st["equity"] / peak)
+
+        def risk(i, planned=0.0):
+            e = earnings.get(i["ticker"])
+            days = int(np.busday_count(now.astimezone(NY).date(), e)) if e else None
+            is_etf = i["sector"] == "תעודת סל"  # קרן מפוזרת לא נספרת במגבלת הסקטור
+            r = E.size_and_stl(i["ticker"], i["market"], i["price"], i["atr"], st, self.rate(i["market"], st["currency"], usdils), {
+                "drawdown": dd, "held_value": value.get(i["ticker"], 0), "sector_value": 0 if is_etf else sector.get(i["sector"], 0) + planned,
+                "sector_known": bool(i["sector"]), "earnings_days": days,
+                "earnings_known": is_etf or (i["market"] == "US" and earn_ok) or self.demo})
+            i.update({k: r.get(k) for k in ("stop", "target", "qty", "cost", "max_loss", "stl")})
+            i["notes"], i["veto"] = r["notes"], r["veto"]
+
+        for i in items:
+            risk(i)
+
+        broke = [i for i in items if i["kind"] in ("confirmed", "initial")]
+        ready = sorted((i for i in broke if not i["veto"] and i["score"] >= st["min_score"]), key=lambda i: -i["score"])
+        buys, planned = [], {}
+        for i in ready:  # מהחזקה לחלשה. מה שכבר הומלץ בריצה הזו נספר במגבלת הסקטור
+            if len(buys) == st["max_buys"]:
+                break
+            risk(i, planned.get(i["sector"], 0))
+            if not i["veto"]:
+                buys.append(i)
+                planned[i["sector"]] = planned.get(i["sector"], 0) + (i["cost"] or 0)
+        taken = {i["ticker"] for i in buys}
+        for i in buys:
+            i["signal"] = "קנייה טכנית"
+        rejected = []
+        for i in broke:
+            if i["ticker"] in taken:
+                continue
+            i["reason"] = i["veto"] or (f"ציון טכני {i['score']}, מתחת לסף {st['min_score']}" if i["score"] < st["min_score"]
+                                        else f"מעבר ל-{st['max_buys']} הקניות החזקות")
+            i["signal"] = "נדחתה"
+            rejected.append(i)
+        rej = {i["ticker"] for i in rejected}
+        pool = [i for i in items if i["ticker"] not in taken | rej and i["kind"] not in ("extended",) and i["price"] >= i["level"] * .85]
+        watch = sorted(pool, key=lambda i: (len(i["missing"]), -i["score"]))[:3]
+        for i in watch:
+            i["signal"] = "למעקב"
+            i["trigger"] = E.tick(i["level"], i["market"], down=False) if i["price"] <= i["level"] else i["price"]
+        near = sorted((i for i in items if i["kind"] in ("near", "unverified", "weak")), key=lambda i: -i["score"])
+
+        port = []
+        for t, h in holds.items():
+            if t not in by:
+                port.append({"ticker": t, "action": "אין נתון", "why": "לא התקבל מחיר מהמקור", "change": "", "qty": h["qty"]})
+                continue
+            i, d = by[t], by[t]["_raw"]
+            w = value[t] / st["equity"] if st["equity"] > 0 and t in value else None
+            a, why, ch = E.portfolio_action(d["m"], {"price": i["price"], "kind": i["kind"], "level": i["level"]}, h, w, st)
+            port.append({"ticker": t, "market": h["market"], "action": a, "why": why, "change": ch, "qty": h["qty"], "price": i["price"],
+                         "gain": i["price"] / h["cost"] - 1 if h["cost"] else None, "weight": w,
+                         "stl": E.stl_order(t, h["market"], h["qty"], h["stop"] or i["stop"]) if a in ("להחזיק", "לחזק", "לצמצם") else None,
+                         "stl_mine": bool(h["stop"])})
+        for i in items:
+            i.pop("_raw", None)
+        for i in broke:  # ההתראה יוצאת מיד, לפני המחקר
+            self.breakout_alert(i, i["ticker"] in taken)
+        rep = {"at": now_iso(), "kind": kind, "demo": self.demo, "ai": self.research_on(), "markets": markets, "notes": notes, "buys": buys, "watch": watch,
+               "breakouts": sorted(broke, key=lambda i: (i["kind"] != "confirmed", -i["score"])), "near": near[:12],
+               "all_near": near[:60] + broke, "rejected": rejected, "portfolio": port, "currency": st["currency"]}
+        if not self.demo:
+            RS.apply(rep, self.known({i["ticker"] for i in buys + watch}))
+        rid = self.s.x("INSERT INTO runs(at,kind,demo,report) VALUES(?,?,?,?)", rep["at"], kind, int(self.demo),
+                       json.dumps(rep, ensure_ascii=False, default=str))
+        for i in buys:
+            i["rec_id"] = self.s.x("INSERT INTO recs(run_id,at,ticker,market,signal,entry,stop,target,qty,demo,body) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                                   rid, rep["at"], i["ticker"], i["market"], i["signal"], i["price"], i["stop"], i["target"], i["qty"],
+                                   int(self.demo), json.dumps(i, ensure_ascii=False, default=str))
+        self.s.x("UPDATE runs SET report=? WHERE id=?", json.dumps(rep, ensure_ascii=False, default=str), rid)
+        for i in buys + watch + rejected:
+            self.s.brain_note(i, self.demo)
+        if kind == "scan" or buys:
+            self.notify(self.summary(rep))
+        self.refresh_watch(by)
+        try:
+            self.request_research()
+        except SourceError as e:
+            log.warning("research: %s", e)
+            self.notify(f"הסריקה הושלמה, אבל המחקר לא נשלח ל-Claude. {e}")
+        return rid
+
+    def item(self, t, mk, d, b, rs, now):
+        m, lv = d["m"], d["live"]
+        return {"ticker": t, "market": mk, "name": d["info"].get("name"), "sector": d["info"].get("sector"),
+                "kind": b["kind"], "kind_he": KIND_HE[b["kind"]], "price": round(b["price"], 2), "level": round(b["level"], 2),
+                "rel_vol": None if b["rel_vol"] is None else round(b["rel_vol"], 2), "missing": ", ".join(b["missing"]),
+                "atr": m["atr"], "score": E.technical_score(m, b, rs), "rs": rs, "signal": "",
+                "unit": "אג'" if mk == "TA" else "$",
+                "as_of": lv["at"].astimezone(IL).strftime("%d.%m.%Y %H:%M") if lv else f"סגירת {m['date']:%d.%m.%Y}",
+                "source": lv["source"] if lv else ("דמו" if self.demo else ("Alpaca, כל הבורסות" if mk == "US" else "EODHD")), "_raw": d}
+
+    def latest(self, kind=None):
+        r = self.s.q("SELECT id,report FROM runs WHERE demo=? AND (? IS NULL OR kind=?) ORDER BY id DESC LIMIT 1", int(self.demo), kind, kind)
+        return {**json.loads(r[0]["report"]), "id": r[0]["id"]} if r else None
+
+    # --- הודעות
+    def breakout_alert(self, i, bought=False):
+        vol = "נפח לא אומת" if i["rel_vol"] is None else f"נפח פי {i['rel_vol']:.1f} מהרגיל"
+        if bought:
+            tail = "עומדת בתנאי הקנייה הטכניים"
+        else:
+            tail = f"לא המלצת קנייה: {i.get('reason') or i['missing'] or 'טרם נחקרה'}"
+        txt = (f"{i['kind_he']}: {i['ticker']}\nמחיר {E.fmt(i['price'])} {i['unit']}, רמה {E.fmt(i['level'])}, {vol}\n{tail}\n"
+               f"STL אם תקנה: {i['stl']['text']}\nשעת הנתון: {i['as_of']}. {i['source']}")
+        aid = self.s.alert(i["ticker"], i["kind"], txt, self.demo)
+        if aid:
+            self.notify(txt, aid)
+
+    def summary(self, r):
+        L = [f"דוח {datetime.now(IL):%H:%M}"]
+        if r["buys"]:
+            for i in r["buys"]:
+                L.append(f"\n{i['signal']}: {i['ticker']} ב-{E.fmt(i['price'])} {i['unit']}, יעד {E.fmt(i['target'])}\nכמות {i['qty'] or 'לא חושבה'}\nSTL: {i['stl']['text']}"
+                         + (f"\nבעד: {i['ai']['bull']}\nנגד: {i['ai']['bear']}\nלבדוק: {i['ai']['check']}" if i.get("ai") else "\nעוד לא נחקרה" + (". Claude יחקור ויעדכן" if self.research_on() else "")))
+        else:
+            L.append("אין כרגע קנייה שעומדת בתנאים.")
+        if r["watch"]:
+            L.append("\nלמעקב: " + "; ".join(f"{i['ticker']} (חסר: {i['missing'] or 'ציון'})" for i in r["watch"]))
+        if not r["breakouts"]:
+            L.append("אין פריצות כרגע.")
+        act = [p for p in r["portfolio"] if p["action"] not in ("להחזיק",)]
+        if act:
+            L.append("\nהתיק: " + "; ".join(f"{p['ticker']} {p['action']}" for p in act))
+        bad = [m["text"] for m in r["markets"].values() if not m["ok"]]
+        if bad:
+            L.append("\nלא נסרק: " + "; ".join(bad))
+        gone = [i for i in r["rejected"] if i.get("ai")]
+        if gone:
+            L.append("\nנפסלו במחקר: " + "; ".join(f"{i['ticker']} ({i['ai']['bear']})" for i in gone))
+        L.append("\nמחקר אוטומטי, לא ייעוץ השקעות.")
+        return "\n".join(L)
+
+    def notify(self, text, alert_id=None):
+        tok, chat = env("TELEGRAM_TOKEN"), env("TELEGRAM_CHAT_ID")
+        if self.demo or not (tok and chat):
+            return False
+        try:
+            r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage", json={"chat_id": chat, "text": text[:4000]}, timeout=15)
+            good = r.status_code == 200
+        except requests.RequestException:
+            good = False
+        if good and alert_id:
+            self.s.x("UPDATE alerts SET sent=1 WHERE id=?", alert_id)
+        if not good:
+            log.warning("telegram message was not delivered")
+        return good
+
+    # --- מעקב רציף, רק אחרי מה שהמשתמש ביקש
+    def refresh_watch(self, by=None):
+        for w in self.s.q("SELECT * FROM watch"):
+            i = (by or {}).get(w["ticker"])
+            if i:
+                self.s.x("UPDATE watch SET atr=? WHERE id=?", i["atr"], w["id"])
+
+    def load_levels(self, w, now):
+        """רמת 55 יום ו-ATR לנייר שבמעקב, פעם ביום."""
+        if self.demo:
+            m = E.metrics(self.demo_data.h[w["ticker"]]) if w["ticker"] in self.demo_data.h else None
+        else:
+            api = self.alpaca() if w["market"] == "US" else self.eodhd()
+            if not api:
+                raise SourceError("חסר מפתח " + ("Alpaca" if w["market"] == "US" else "EODHD") + " לחישוב רמת הפריצה")
+            h, _ = api.daily([w["ticker"]], now)
+            m = E.metrics(h[w["ticker"]]) if w["ticker"] in h else None
+        if not m:
+            raise SourceError("אין מספיק היסטוריה, בדוק את הסימול")
+        self.s.x("UPDATE watch SET level=?,atr=?,prev_close=? WHERE id=?", m["level"], m["atr"], m["close"], w["id"])
+
+    def watch_quote(self, w, now):
+        if self.demo:
+            p = self.demo_data.lv.get(w["ticker"])
+            if p is None:
+                raise SourceError("הסימול לא קיים בדמו")
+            return {"price": p * (1 + np.random.default_rng().normal(0, .002)), "at": now, "source": "דמו"}
+        if w["market"] == "TA":
+            if not self.eodhd():
+                raise SourceError("חסר מפתח EODHD")
+            q = self.eodhd().live([w["ticker"]], now).get(w["ticker"])
+        elif self.finnhub():
+            q = self.finnhub().quote(w["ticker"])
+        elif self.alpaca():
+            q = self.alpaca().live([w["ticker"]], now).get(w["ticker"])
+        else:
+            raise SourceError("חסר מפתח Finnhub או Alpaca")
+        if not q or now - q["at"] > timedelta(minutes=45):
+            raise SourceError("אין מחיר עדכני, ייתכן שהשוק סגור")
+        return q
+
+    def check_watch(self, w, now):
+        """בדיקה אחת. מחזיר את ההתראות שנוצרו."""
+        made = []
+        try:
+            q = self.watch_quote(w, now)
+        except SourceError as e:
+            self.s.x("UPDATE watch SET error=? WHERE id=?", str(e), w["id"])
+            return made
+        p, unit = q["price"], "אג'" if w["market"] == "TA" else "$"
+        day = now.astimezone(IL).date().isoformat()
+        hits = []
+        if w["level"] and p > w["level"]:
+            hits.append((f"watch-level-{round(w['level'], 2)}", f"פרצה את רמת 55 הימים ({E.fmt(w['level'])}). נפח לא אומת, לא המלצת קנייה", True))
+        if w["above"] and p >= w["above"]:
+            hits.append((f"watch-above-{w['above']}", f"הגיעה למחיר שביקשת, מעל {E.fmt(w['above'])}", True))
+        if w["below"] and p <= w["below"]:
+            hits.append((f"watch-below-{w['below']}", f"ירדה למחיר שביקשת, מתחת ל-{E.fmt(w['below'])}", False))
+        if w["prev_close"] and abs(p / w["prev_close"] - 1) >= .05:
+            hits.append((f"watch-move-{day}", f"זזה {p / w['prev_close'] - 1:+.1%} מהסגירה הקודמת", False))
+        for kind, why, stl in hits:
+            txt = f"מעקב: {w['ticker']} {why}\nמחיר {E.fmt(p)} {unit}"
+            if stl and w["atr"]:
+                stop = E.tick(p - self.s.settings()["stop_atr"] * w["atr"], w["market"])
+                txt += f"\nSTL אם תקנה: {E.stl_order(w['ticker'], w['market'], 0, stop)['text']}"
+            txt += f"\nשעת הנתון: {q['at'].astimezone(IL):%d.%m.%Y %H:%M}. {q['source']}"
+            aid = self.s.alert(w["ticker"], kind, txt, self.demo)
+            if aid:
+                made.append(txt)
+                self.notify(txt, aid)
+        self.s.x("UPDATE watch SET last=?,last_at=?,source=?,error=NULL WHERE id=?", p, q["at"].astimezone(IL).strftime("%d.%m %H:%M"), q["source"], w["id"])
+        return made
+
+    @staticmethod
+    def session(market, now):
+        """שעות מסחר רגילות. חגים מתגלים לפי שעת הנתון עצמו."""
+        t = now.astimezone(NY if market == "US" else IL)
+        n = t.hour * 60 + t.minute
+        if t.weekday() > 4:
+            return False
+        return 570 <= n < 965 if market == "US" else 600 <= n < (865 if t.weekday() == 4 else 1080)
+
+    # --- לולאות רקע
+    def start(self):
+        for f in (self._schedule, self._watch_loop, self._research_loop):
+            threading.Thread(target=f, daemon=True, name=f.__name__).start()
+
+    def due(self, now, done):
+        """ריצות שהגיע זמנן, עם חלון איחור של 20 דקות. done: מפתחות שכבר רצו."""
+        t, st, out = now.astimezone(IL), self.s.settings(), []
+        if t.weekday() > 4:
+            return out
+        for hm in st["run_times"]:
+            h, m = map(int, hm.split(":"))
+            base = t.replace(hour=h, minute=m, second=0, microsecond=0)
+            for kind, at in (("scan", base), ("followup", base + timedelta(minutes=st["followup_minutes"]))):
+                k = f"{t.date()} {hm} {kind}"
+                if timedelta(0) <= t - at < timedelta(minutes=20) and k not in done:
+                    out.append((k, kind))
+        return out
+
+    def _schedule(self):
+        f = self.s.dir / "schedule.json"
+        done = set(json.loads(f.read_text())) if f.exists() else set()
+        while not self.stop.wait(10):
+            try:
+                for k, kind in self.due(datetime.now(timezone.utc), done):
+                    if self.busy.locked():
+                        break
+                    done = {x for x in done if x[:10] >= k[:10]} | {k}
+                    f.write_text(json.dumps(sorted(done)))
+                    self.run(kind)
+            except Exception:
+                log.exception("scheduler")
+
+    def _watch_loop(self):
+        next_at, level_day = {}, {}
+        while not self.stop.wait(2):
+            for w in self.s.q("SELECT * FROM watch"):
+                now = datetime.now(timezone.utc)
+                if (not self.demo and not self.session(w["market"], now)) or time.time() < next_at.get(w["id"], 0):
+                    continue
+                # Finnhub: 60 קריאות לדקה. 50 ניירות פעם בדקה, בפער של שנייה. תל אביב: פעם ב-5 דקות.
+                next_at[w["id"]] = time.time() + (60 if w["market"] == "US" else 300)
+                try:
+                    today = now.astimezone(IL).date()
+                    if level_day.get(w["id"]) != today or not w["level"]:
+                        level_day[w["id"]] = today
+                        try:
+                            self.load_levels(w, now)
+                        except SourceError as e:
+                            log.warning("levels %s: %s", w["ticker"], e)
+                        w = self.s.q("SELECT * FROM watch WHERE id=?", w["id"])[0]
+                    self.check_watch(w, now)
+                except Exception:
+                    log.exception("watch %s", w["ticker"])
+                if self.stop.wait(1.1):
+                    return
+
+    # --- בדיקת חיבורים
+    def check_sources(self):
+        now, out = datetime.now(timezone.utc), []
+        def t(name, have, f):
+            if not have:
+                out.append({"name": name, "state": "off", "text": "לא הוגדר מפתח"})
+                return
+            try:
+                out.append({"name": name, "state": "ok", "text": f()})
+            except SourceError as e:
+                out.append({"name": name, "state": "bad", "text": str(e)})
+            except Exception as e:
+                out.append({"name": name, "state": "bad", "text": f"תשובה לא צפויה ({type(e).__name__})"})
+        def alp():
+            h, _ = self.alpaca().daily(["SPY"], now)
+            d = h["SPY"]
+            return f"עובד. סגירת SPY ב-{d.index[-1]}: {d.close.iloc[-1]:,.2f} $"
+        def fin():
+            q = self.finnhub().quote("AAPL")
+            return f"עובד. AAPL: {q['price']:,.2f} $, נכון ל-{q['at'].astimezone(IL):%d.%m %H:%M}"
+        def eod():
+            api = self.eodhd()
+            n = len(api.symbols())
+            if not n:
+                raise SourceError("הספק לא מחזיר ניירות מתל אביב. אל תשלם על מנוי לפני שזה עובד")
+            h, _ = api.daily(["LUMI"], now)
+            if "LUMI" not in h:
+                raise SourceError(f"יש {n} ניירות, אבל אין היסטוריה ללאומי")
+            d = h["LUMI"]
+            return f"{n} ניירות מתל אביב. סגירת לאומי ב-{d.index[-1]}: {d.close.iloc[-1]:,.0f}. השווה לאתר הבורסה וודא שזה באגורות"
+        t("Alpaca", self.alpaca(), alp)
+        t("Finnhub", self.finnhub(), fin)
+        t("EODHD", self.eodhd(), eod)
+        def gh():
+            self.mailbox().ensure_branch()
+            return "עובד. הצוות האדום רץ על מנוי Claude שלך"
+        t("מחקר, דרך GitHub", env("GITHUB_REPO") and env("GITHUB_TOKEN") and not self.demo, gh)
+        t("שער דולר, בנק ישראל", True, lambda: f"עובד. {P.usd_ils():.3f} ₪")
+        def tg():
+            if not self.notify("בדיקת חיבור מהקרן של אובי-וואן"):
+                raise SourceError("ההודעה לא נשלחה, בדוק את הטוקן ואת מספר הצ'אט")
+            return "נשלחה הודעת בדיקה"
+        t("טלגרם", env("TELEGRAM_TOKEN") and env("TELEGRAM_CHAT_ID") and not self.demo, tg)
+        return out

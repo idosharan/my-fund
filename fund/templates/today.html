@@ -1,0 +1,36 @@
+{% extends "base.html" %}{% block title %}היום{% endblock %}
+{% macro card(i) %}<article class="rec" id="rec{{ i.rec_id }}">
+<div class="top"><h3>{{ i.ticker }}</h3><span class="soft">{{ i.name or '' }}</span><span>{{ i.signal }}. {{ i.kind_he }}, ציון טכני {{ i.score }}</span></div>
+{% set cur='₪' if r.currency=='ILS' else '$' %}{% set a=i.stop %}{% set z=i.target %}{% set pe=(i.price-a)/(z-a)*100 %}
+<div class="rail" role="img" aria-label="סטופ {{ i.stop|fmt }}, כניסה {{ i.price|fmt }}, יעד {{ i.target|fmt }}"><i class="risk" style="left:0;width:{{ pe }}%"></i><i class="gain" style="left:{{ pe }}%;right:0"></i>
+<div style="left:0" class="down">סטופ<b>{{ i.stop|fmt }}</b></div><div style="left:{{ pe }}%">כניסה<b>{{ i.price|fmt }} {{ i.unit }}</b></div><div style="left:100%" class="up">יעד<b>{{ i.target|fmt }}</b></div></div>
+<p>{% if i.qty %}כמות מרבית לפי כללי הסיכון: <b>{{ i.qty }}</b>, עלות {{ i.cost|fmt }} {{ cur }}, הפסד מתוכנן בסטופ {{ i.max_loss|fmt }} {{ cur }}.{% else %}הכמות לא חושבה.{% endif %}
+פרצה את {{ i.level|fmt }}{% if i.rel_vol %} בנפח פי {{ i.rel_vol }} מהרגיל{% endif %}.</p>
+<div class="stl"><div>פקודת STL, להעתקה לברוקר אחרי שהקנייה בוצעה<br><code id="o{{ i.rec_id }}">{{ i.stl.text }}</code><br><span class="small soft">{{ i.stl.explain }}</span></div>
+<form method="post" action="{{ url_for('stl',rid=i.rec_id) }}"><button type="button" class="quiet" data-copy="o{{ i.rec_id }}">העתק</button>
+<button name="use" value="yes" class="quiet" aria-pressed="{{ 'true' if choice[i.rec_id]=='yes' else 'false' }}">אשתמש</button><button name="use" value="no" class="quiet" aria-pressed="{{ 'true' if choice[i.rec_id]=='no' else 'false' }}">לא אשתמש</button></form></div>
+{% if i.ai %}{{ res(i.ai) }}{% elif r.ai %}<div class="research"><p><b>ממתינה למחקר ולצוות האדום.</b> Claude יעדכן כאן כשיסיים.</p></div>{% endif %}<ul class="notes">{% for n in i.notes %}<li>{{ n }}</li>{% endfor %}<li>נתון מ-{{ i.as_of }}. {{ i.source }}</li></ul></article>{% endmacro %}
+{% macro res(a) %}<div class="research"><p><b>הצוות האדום: {{ {'pass':'עברה','conditional':'עברה בתנאי','fail':'נפסלה'}[a.verdict] }}</b>, עמידות {{ a.strength }} מתוך 10</p><p><b>בעד:</b> {{ a.bull }}</p><p><b>נגד:</b> {{ a.bear }}</p><p><b>לבדוק לפני קנייה:</b> {{ a.check }}</p><details><summary>המחקר המלא והמקורות</summary><p class="pre">{{ a.text }}</p><ul>{% for s in a.sources %}<li><a href="{{ s.url }}" target="_blank" rel="noopener noreferrer">{{ s.title }}</a></li>{% endfor %}</ul></details></div>{% endmacro %}
+{% macro brk(rows) %}<div class="scroll"><table><tr><th>נייר<th>מצב<th>מחיר<th>רמה<th>נפח<th>STL אם תקנה<th>הערה<th>נתון מ-</tr>
+{% for i in rows %}<tr><td><b>{{ i.ticker }}</b><td>{{ i.kind_he }}<td>{{ i.price|fmt }} {{ i.unit }}<td>{{ i.level|fmt }}<td>{% if i.rel_vol %}פי {{ i.rel_vol }}{% else %}לא אומת{% endif %}<td><code>{{ i.stl.text if i.stl else '' }}</code><td>{{ i.reason or i.missing or 'עומדת בתנאים' }}<td class="small">{{ i.as_of }}</tr>{% endfor %}</table></div>{% endmacro %}
+{% block body %}
+<div class="bar"><div>{% if not r %}<h1>עוד לא הייתה סריקה</h1><p class="soft">הגדר מפתחות, בדוק את החיבורים בעמוד ההגדרות, ואז לחץ על "סרוק עכשיו".</p>
+{% elif r.failed %}<h1>הסריקה האחרונה נכשלה</h1><p>{{ r.failed }}</p>
+{% else %}<h1>{% if r.buys|length==1 %}הזדמנות קנייה אחת{% elif r.buys %}{{ r.buys|length }} הזדמנויות קנייה{% else %}אין היום קנייה שעומדת בתנאים{% endif %}</h1><p>{% if r.breakouts|length==1 %}פריצה אחת{% elif r.breakouts %}{{ r.breakouts|length }} פריצות{% else %}אין פריצות כרגע{% endif %}. הסריקה הסתיימה ב-<span data-at="{{ r.at }}">{{ r.at }}</span>.</p>{% endif %}</div>
+<div><form method="post" action="{{ url_for('run') }}" style="display:inline"><button{% if busy %} disabled{% endif %}>{{ 'סורק' if busy else 'סרוק עכשיו' }}</button></form> {% if r and not r.failed %}<a class="btn quiet" href="{{ url_for('claude') }}">מחקר עם Claude</a>{% endif %}</div></div>
+{% if busy %}<p class="note" role="status">{{ busy }}. הסריקה הראשונה ביום נמשכת כמה דקות, והדף יתעדכן לבד.</p>{% endif %}
+{% if r and not r.failed %}
+{% for k,m in r.markets.items() %}<p class="{{ 'small soft' if m.ok else 'note bad' }}">{{ 'תל אביב' if k=='TA' else 'ארה"ב' }}: {{ m.text }}</p>{% endfor %}
+<p class="note">{% if r.ai %}הסינון טכני, והמחקר נכתב על ידי Claude ועלול לטעות. בדוק את המקורות לפני החלטה.{% else %}זה סינון טכני בלבד. דוחות, חדשות והצוות האדום לא בדקו את הניירות.{% endif %} היעד הוא פי 2 מהסיכון, לא תחזית.</p>
+{% if f and not f.failed %}<h2>אימות מ-<span data-at="{{ f.at }}">{{ f.at }}</span></h2>{% if f.buys %}{% for i in f.buys %}{{ card(i) }}{% endfor %}{% elif f.breakouts %}{{ brk(f.breakouts) }}{% else %}<p>הבדיקה החוזרת לא מצאה פריצה חדשה.</p>{% endif %}{% endif %}
+{% for i in r.buys %}{{ card(i) }}{% endfor %}
+<h2>שלוש המועמדות הקרובות ביותר</h2>{% if r.watch %}<div class="scroll"><table><tr><th>נייר<th>מחיר<th>נבדקת שוב מעל<th>מה חסר<th>STL אם תקנה<th>נתון מ-</tr>
+{% for i in r.watch %}<tr><td><b>{{ i.ticker }}</b> <span class="soft small">{{ i.name or '' }}</span><td>{{ i.price|fmt }} {{ i.unit }}<td>{{ i.trigger|fmt }}<td>{{ i.missing or 'ציון טכני נמוך' }}<td><code>{{ i.stl.text if i.stl else '' }}</code><td class="small">{{ i.as_of }}</tr>{% endfor %}</table></div>{% else %}<p>אין נייר קרוב מספיק לרמת פריצה.</p>{% endif %}
+{% for i in r.watch if i.ai %}<h2>מחקר על {{ i.ticker }}</h2><div class="rec">{{ res(i.ai) }}</div>{% endfor %}
+{% for i in r.rejected if i.ai %}<h2>{{ i.ticker }} נפסלה במחקר</h2><div class="rec">{{ res(i.ai) }}</div>{% endfor %}
+<h2>פריצות</h2>{% if r.breakouts %}{{ brk(r.breakouts) }}{% else %}<p>אין פריצות כרגע.</p>{% endif %}
+{% if r.near %}<h2>לקראת פריצה</h2>{{ brk(r.near) }}{% endif %}
+{% if r.portfolio %}<h2>התיק שלך</h2><div class="scroll"><table><tr><th>נייר<th>פעולה<th>סיבה<th>מה ישנה את זה</tr>{% for p in r.portfolio %}<tr><td><b>{{ p.ticker }}</b><td>{{ p.action }}<td>{{ p.why }}<td>{{ p.change }}</tr>{% endfor %}</table></div>{% endif %}
+{% if r.notes %}<h2>הערות על הנתונים</h2><ul class="notes">{% for n in r.notes %}<li>{{ n }}</li>{% endfor %}</ul>{% endif %}{% endif %}
+{% endblock %}{% block js %}<script>document.querySelectorAll('[data-at]').forEach(e=>e.textContent=new Date(e.dataset.at).toLocaleString('he-IL',{timeZone:'Asia/Jerusalem',dateStyle:'short',timeStyle:'short'}));
+{% if busy %}setInterval(async()=>{try{if(!(await(await fetch('/status')).json()).busy)location.reload()}catch(e){}},2000){% endif %}</script>{% endblock %}

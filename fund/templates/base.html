@@ -1,0 +1,14 @@
+<!doctype html><html lang="he" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>{% block title %}{% endblock %} | הקרן של אובי-וואן</title>
+<meta name="theme-color" content="#15293b"><link rel="manifest" href="{{ url_for('manifest') }}"><link rel="icon" href="{{ url_for('static',filename='icon-192.png') }}"><link rel="apple-touch-icon" href="{{ url_for('static',filename='icon-192.png') }}">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Hebrew:wght@400;600&display=swap">
+<link rel="stylesheet" href="{{ url_for('static',filename='style.css') }}">
+<header><div><b>הקרן של אובי-וואן</b>{% block nav %}<nav>
+{% for p,t in [('today','היום'),('watch','מעקב'),('portfolio','התיק שלי'),('history','היסטוריה'),('settings','הגדרות')] %}<a href="{{ url_for(p) }}"{% if page==p %} aria-current="page"{% endif %}>{{ t }}</a>{% endfor %}</nav>{% endblock %}</div></header>
+<main>{% if demo %}<p class="note">מצב דמו: כל הניירות והמחירים כאן מומצאים. אין לקנות לפיהם.</p>{% endif %}
+{% for c,m in get_flashed_messages(with_categories=true) %}<p class="note {{ c }}" role="status">{{ m }}</p>{% endfor %}
+{% block body %}{% endblock %}</main>
+<script>document.querySelectorAll('table').forEach(t=>{const h=[...t.querySelectorAll('th')].map(x=>x.textContent);if(h.length)t.classList.add('stack');t.querySelectorAll('tr').forEach(r=>[...r.cells].forEach((c,i)=>{if(c.tagName=='TD'&&h[i]){c.dataset.label=h[i];if(i){const d=document.createElement('div');d.append(...c.childNodes);c.append(d)}}}))});
+document.querySelectorAll('[data-copy]').forEach(b=>b.onclick=async()=>{const e=document.getElementById(b.dataset.copy),t=e.value||e.textContent;try{await navigator.clipboard.writeText(t);b.textContent='הועתק'}catch(x){const r=document.createRange();r.selectNodeContents(e);getSelection().removeAllRanges();getSelection().addRange(r)}})</script>
+{% block js %}{% endblock %}
+</html>
