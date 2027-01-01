@@ -1,1 +1,21 @@
-{"id": "", "items": []}
+{
+ "id": "2027-01-01T14:36:37+00:00",
+ "items": [
+  {
+   "ticker": "KO",
+   "market": "US",
+   "name": "Coca-Cola",
+   "sector": "Consumer Staples",
+   "price": null,
+   "unit": "$",
+   "level": null,
+   "kind_he": "בדיקת חיבור, לא המלצה",
+   "rel_vol": null,
+   "score": null,
+   "stop": null,
+   "missing": "",
+   "as_of": "",
+   "source": "רשומת ניסיון"
+  }
+ ]
+}
