@@ -127,7 +127,7 @@ def rs_go(tmp_path, monkeypatch):
 def test_queue_has_no_private_data(tmp_path, monkeypatch):
     sv, st, gh, q, _ = rs_go(tmp_path, monkeypatch); raw = gh.files["queue.json"]
     assert 1 <= len(q["items"]) <= 5 and set(q["items"][0]) == set(RS.FIELDS)
-    assert not any(x in raw for x in ("100000", "777", "qty", "cost", "max_loss", "TOK")) and sv.pending["id"] == q["id"]
+    assert not any(x in raw for x in ("100000", "777", "qty", "cost", "max_loss", "TOK")) and sv.pending[0]["id"] == q["id"]
 
 def test_results_update_report_once(tmp_path, monkeypatch):
     sv, st, gh, q, t = rs_go(tmp_path, monkeypatch); buys = [i["ticker"] for i in sv.latest()["buys"]]
@@ -135,7 +135,7 @@ def test_results_update_report_once(tmp_path, monkeypatch):
     gh.files["results.json"] = json.dumps({"id": "old", "items": [res(a, "fail")]}); assert sv.collect_research() == [] and sv.pending
     sent = []; monkeypatch.setattr(sv, "notify", lambda x, *_: sent.append(x))
     gh.files["results.json"] = json.dumps({"id": q["id"], "items": [res(a, "pass"), res(b, "fail"), res("HACK", "pass"), "junk"]})
-    assert {i["ticker"] for i in sv.collect_research()} == {a, b} and sv.pending is None and sv.collect_research() == []
+    assert {i["ticker"] for i in sv.collect_research()} == {a, b} and sv.pending == [] and sv.collect_research() == []
     r = sv.latest(); A_ = next(i for i in r["buys"] if i["ticker"] == a)
     assert A_["signal"] == "קנייה, עברה מחקר" and A_["ai"]["strength"] == 10 and [s["url"] for s in A_["ai"]["sources"]] == ["https://sec.gov/a"]
     assert b not in [i["ticker"] for i in r["buys"]] and "חוב גבוה" in next(i for i in r["rejected"] if i["ticker"] == b)["reason"]
@@ -149,9 +149,21 @@ def test_bad_result_is_not_a_pass():
     assert RS.clean(res("A", "pass")) and not any(RS.clean(x) for x in (res("A", "pass", sources=[]), res("A", "maybe"), res("A", "pass", bear=""), {"ticker": "A"}))
 
 def test_pending_survives_restart(tmp_path, monkeypatch):
-    sv, st, gh, q, _ = rs_go(tmp_path, monkeypatch); assert S.Service(st).pending["tickers"] == sv.pending["tickers"]
+    sv, st, gh, q, _ = rs_go(tmp_path, monkeypatch); assert S.Service(st).pending == sv.pending != []
 
 def test_github_failure_does_not_break_scan(tmp_path, monkeypatch):
     t = datetime(2027, 1, 5, 17, 15, tzinfo=P.IL).astimezone(timezone.utc)
     monkeypatch.setenv("GITHUB_REPO", "u/my-fund"); monkeypatch.setenv("GITHUB_TOKEN", "TOK"); monkeypatch.setattr(RS.requests, "request", lambda *a, **k: R({}, 401))
     sv, st, _ = go(tmp_path, monkeypatch, t); assert sv.run("scan", t) and not sv.latest().get("failed")
+
+def test_followup_keeps_running_request_and_uses_early_research(tmp_path, monkeypatch):
+    t = datetime(2027, 1, 5, 16, 45, tzinfo=P.IL).astimezone(timezone.utc)
+    monkeypatch.setenv("GITHUB_REPO", "u/my-fund"); monkeypatch.setenv("GITHUB_TOKEN", "TOK"); gh = GH(); monkeypatch.setattr(RS.requests, "request", gh)
+    sv, st, _ = go(tmp_path, monkeypatch, t); st.save_settings({"ai_max": 200}); sv.run("scan", t)
+    q = json.loads(gh.files["queue.json"]); assert "SAB" in [i["ticker"] for i in q["items"]] and "SAB" not in [i["ticker"] for i in sv.latest()["buys"]]
+    t2 = t + timedelta(minutes=30); get, _ = fake(t2); monkeypatch.setattr(P.requests, "get", get); sv.run("followup", t2)
+    assert sv.pending[0]["id"] == q["id"]                                                       # הבקשה המקורית עדיין פתוחה
+    gh.files["results.json"] = json.dumps({"id": q["id"], "items": [res("SAB", "fail")]})       # תוצאה שמגיעה אחרי האימות
+    sv.collect_research(); f = sv.latest("followup")
+    assert "SAB" not in [i["ticker"] for i in f["buys"]] and any(i["ticker"] == "SAB" and i.get("ai") for i in f["rejected"])
+    sv.run("followup", t2); assert any(i["ticker"] == "SAB" and i.get("ai") for i in sv.latest("followup")["rejected"])   # מחקר מוכן מראש

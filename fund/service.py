@@ -27,8 +27,7 @@ class Service:
         self.demo_data = P.Demo() if demo else None
         self.stop = threading.Event()
         f = store.dir / "pending.json"
-        p = json.loads(f.read_text()) if f.exists() else None
-        self.pending = {**p, "tickers": set(p["tickers"])} if p else None
+        self.pending = json.loads(f.read_text()) if f.exists() else []
 
     # --- מקורות
     def alpaca(self):
@@ -60,38 +59,48 @@ class Service:
         a, b = self.latest("scan"), self.latest("followup")
         return [r for r in (a, b if a and b and b["id"] > a["id"] else None) if r and not r.get("failed")]
 
-    def request_research(self):
-        """אחרי ריצה: שולח לתור עד 5 מניות שעוד לא נחקרו. קניות קודם, אחר כך מועמדות."""
+    def request_research(self, kind="scan"):
+        """אחרי ריצה: שולח לתור עד 5 מניות שעוד לא נחקרו. קניות, מועמדות, ואז מי שקרובה לפריצה.
+        כך המחקר כבר מוכן כשהפריצה מאומתת חצי שעה אחר כך."""
         box = self.mailbox()
         if not box:
             return
         rs, todo = self.reports(), {}
-        for i in [x for r in rs for x in r["buys"]] + [x for r in rs for x in r["watch"]]:
-            if not i.get("ai") and i["sector"] != "תעודת סל":
+        near = [x for r in rs for x in r["all_near"] if x["kind"] in ("unverified", "near")]
+        done = self.known({x["ticker"] for x in near})
+        for i in [x for r in rs for x in r["buys"]] + [x for r in rs for x in r["watch"]] + near:
+            if not i.get("ai") and i["ticker"] not in done and i["sector"] != "תעודת סל":
                 todo.setdefault(i["ticker"], {k: i.get(k) for k in RS.FIELDS})
-        q = {"id": now_iso(), "items": list(todo.values())[:self.s.settings()["ai_max"]]}
+        items = list(todo.values())[:self.s.settings()["ai_max"]]
+        names = {x["ticker"] for x in items}
+        if kind == "followup" and names <= {t for p in self.pending for t in p["tickers"]}:
+            return  # הכול כבר אצל Claude, לא מחליפים לו את התור באמצע
+        q = {"id": now_iso(), "items": items}
         box.write("queue.json", q)
-        self.pending = {"id": q["id"], "tickers": {x["ticker"] for x in q["items"]}, "since": time.time()} if q["items"] else None
-        (self.s.dir / "pending.json").write_text(json.dumps({**self.pending, "tickers": sorted(self.pending["tickers"])} if self.pending else None))
+        if items:
+            self.set_pending([*self.pending, {"id": q["id"], "tickers": sorted(names), "since": time.time()}])
+
+    def set_pending(self, ps):
+        """בקשות פתוחות מ-6 השעות האחרונות. נשמר בדיסק כדי לשרוד הפעלה מחדש."""
+        self.pending = [p for p in ps if time.time() - p["since"] < 6 * 3600]
+        (self.s.dir / "pending.json").write_text(json.dumps(self.pending))
 
     def collect_research(self):
-        """קורא תוצאות רק לתור הנוכחי ורק לניירות שביקשנו. מחזיר את הניירות שעודכנו."""
-        p = self.pending
-        if not p or not (box := self.mailbox()):
-            return []
-        if time.time() - p["since"] > 6 * 3600:
-            self.pending = None
+        """קורא תוצאות רק לבקשה פתוחה ורק לניירות שביקשנו. מחזיר את הניירות שעודכנו."""
+        box = self.mailbox()
+        self.set_pending(self.pending)
+        if not self.pending or not box:
             return []
         res, _ = box.read("results.json")
-        if not isinstance(res, dict) or res.get("id") != p["id"]:
+        p = next((p for p in self.pending if isinstance(res, dict) and p["id"] == res.get("id")), None)
+        if not p:
             return []
         found = {}
         for x in res.get("items") or []:
             if isinstance(x, dict) and x.get("ticker") in p["tickers"] and (c := RS.clean(x)):
                 found[x["ticker"]] = c
                 self.s.x("INSERT INTO ai_research(at,ticker,body) VALUES(datetime('now'),?,?)", x["ticker"], json.dumps(c, ensure_ascii=False))
-        self.pending = None
-        (self.s.dir / "pending.json").write_text("null")
+        self.set_pending([x for x in self.pending if x["id"] != p["id"]])
         hits = {}
         for r in self.reports():
             for i in RS.apply(r, found):
@@ -104,7 +113,7 @@ class Service:
             a = i["ai"]
             L.append(f"\n{i['ticker']}: {i['signal'] if i.get('rec_id') else 'למעקב'}, עמידות {a['strength']}/10\nבעד: {a['bull']}\nנגד: {a['bear']}\nלבדוק: {a['check']}")
             self.s.brain_note(i, self.demo)
-        miss = sorted(p["tickers"] - set(found))
+        miss = sorted(set(p["tickers"]) - set(found))
         if miss:
             L.append("\nלא נחקרו: " + ", ".join(miss))
         self.notify("\n".join(L) + "\n\nמחקר אוטומטי, לא ייעוץ השקעות.")
@@ -314,7 +323,8 @@ class Service:
         for i in watch:
             i["signal"] = "למעקב"
             i["trigger"] = E.tick(i["level"], i["market"], down=False) if i["price"] <= i["level"] else i["price"]
-        near = sorted((i for i in items if i["kind"] in ("near", "unverified", "weak")), key=lambda i: -i["score"])
+        near = sorted((i for i in items if i["kind"] in ("near", "unverified", "weak")),
+                      key=lambda i: (i["kind"] != "unverified", -i["score"]))  # מעל הרמה ומחכה לנפח: ראשונה
 
         port = []
         for t, h in holds.items():
@@ -350,7 +360,7 @@ class Service:
             self.notify(self.summary(rep))
         self.refresh_watch(by)
         try:
-            self.request_research()
+            self.request_research(kind)
         except SourceError as e:
             log.warning("research: %s", e)
             self.notify(f"הסריקה הושלמה, אבל המחקר לא נשלח ל-Claude. {e}")
