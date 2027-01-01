@@ -16,7 +16,17 @@ MIN_PASSWORD = 12
 
 
 def cloud_mode():
-    return os.environ.get("CLOUD") == "1" or bool(os.environ.get("RENDER"))
+    return any(os.environ.get(k) for k in ("CLOUD", "RENDER", "RAILWAY_ENVIRONMENT_ID", "RAILWAY_PUBLIC_DOMAIN"))
+
+
+def data_folder():
+    """FUND_DATA אם הוגדר, אחרת הדיסק של Railway אם מחובר. None: תיקיית data רגילה."""
+    return os.environ.get("FUND_DATA") or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or None
+
+
+def no_disk():
+    """ב-Railway בלי דיסק הנתונים נמחקים בכל הפעלה מחדש, וחייבים להגיד את זה."""
+    return bool(os.environ.get("RAILWAY_ENVIRONMENT_ID")) and not data_folder()
 
 
 def session_key(store, password):
@@ -34,7 +44,7 @@ def create(store, demo, cloud=False):
         raise SystemExit(f"APP_PASSWORD חסרה או קצרה מ-{MIN_PASSWORD} תווים. האפליקציה לא עולה לרשת בלי סיסמה.")
     hosts = {"127.0.0.1", "localhost"}
     if cloud:
-        hosts |= {h.strip().lower() for h in (os.environ.get("APP_HOST", "") + "," + os.environ.get("RENDER_EXTERNAL_HOSTNAME", "")).split(",") if h.strip()}
+        hosts |= {h.strip().lower() for h in ",".join(os.environ.get(k, "") for k in ("APP_HOST", "RENDER_EXTERNAL_HOSTNAME", "RAILWAY_PUBLIC_DOMAIN")).split(",") if h.strip()}
     fails = []
     app = Flask(__name__, template_folder="fund/templates", static_folder="fund/static")
     app.secret_key = session_key(store, password)
@@ -116,7 +126,7 @@ def create(store, demo, cloud=False):
 
     @app.context_processor
     def common():
-        return {"demo": demo, "cloud": cloud, "locked": bool(password), "busy": svc.status if svc.busy.locked() else ""}
+        return {"demo": demo, "cloud": cloud, "locked": bool(password), "no_disk": no_disk(), "busy": svc.status if svc.busy.locked() else ""}
 
     def num(name, lo=0.0, hi=1e12, blank=None):
         raw = (request.form.get(name) or "").replace(",", "").strip()
@@ -264,7 +274,7 @@ def create(store, demo, cloud=False):
 if __name__ == "__main__":
     load_dotenv(ROOT / ".env")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    store = Store(ROOT / "data-demo" if DEMO else None)
+    store = Store(ROOT / "data-demo" if DEMO else data_folder())
     CLOUD = cloud_mode()
     app = create(store, DEMO, CLOUD)
     app.svc.start()

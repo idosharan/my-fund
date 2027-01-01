@@ -2,5 +2,5 @@
 - אין חיבור לברוקר ואין שליחת פקודות.
 - הריפו ציבורי. מפתחות רק במשתני סביבה, אף פעם לא בקובץ או ב-commit. שווי תיק, כמויות ואחזקות לא נכנסים ל-`queue.json`.
 - חישובים, סטופ וכמות נשארים בקוד (`fund/engine.py`). מחקר לא משנה אותם.
-- לפני push ל-`main` מריצים `python -m pytest tests`. כל push ל-`main` מפעיל פריסה ב-Render.
+- לפני push ל-`main` מריצים `python -m pytest tests`. כל push ל-`main` מפעיל פריסה ב-Railway, אם הוא מחובר.
 - הענף `research` משמש רק ל-`queue.json` ול-`results.json`. הוראות המחקר: `claude/task.md`.

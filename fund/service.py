@@ -516,8 +516,19 @@ class Service:
 
     # --- לולאות רקע
     def start(self):
-        for f in (self._schedule, self._watch_loop, self._research_loop):
+        for f in (self._schedule, self._watch_loop, self._research_loop, self._heartbeat):
             threading.Thread(target=f, daemon=True, name=f.__name__).start()
+
+    def _heartbeat(self):
+        """Railway מרדים שירות אחרי 5 דקות בלי תעבורה יוצאת, ואז הסריקות לא היו מתחילות.
+        בקשה קטנה כל 4 דקות. זמן הריצה מחויב מתוך השימוש החודשי הכלול בתוכנית."""
+        if not os.environ.get("RAILWAY_ENVIRONMENT_ID"):
+            return
+        while not self.stop.wait(240):
+            try:
+                requests.head("https://api.github.com/", timeout=10, headers=P.UA)
+            except requests.RequestException:
+                pass
 
     def due(self, now, done):
         """ריצות שהגיע זמנן, עם חלון איחור של 20 דקות. done: מפתחות שכבר רצו."""

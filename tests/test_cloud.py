@@ -45,3 +45,21 @@ def test_lockout(cl):
 
 def test_session_survives_restart_but_not_password_change(tmp_path, monkeypatch):
     s = Store(tmp_path); assert A.session_key(s, "a") == A.session_key(s, "a") != A.session_key(s, "b")
+
+def test_railway_settings(tmp_path, monkeypatch):
+    for k in ("FUND_DATA", "CLOUD", "RENDER", "RENDER_EXTERNAL_HOSTNAME"): monkeypatch.delenv(k, raising=False)
+    assert not A.cloud_mode() and not A.no_disk() and A.data_folder() is None
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT_ID", "e"); monkeypatch.setenv("RAILWAY_PUBLIC_DOMAIN", "my.up.railway.app"); monkeypatch.setenv("APP_PASSWORD", PW)
+    assert A.cloud_mode() and A.no_disk()
+    b = "https://my.up.railway.app"; c = A.create(Store(tmp_path), True, True).test_client()
+    assert c.post("/login", data={"password": PW}, base_url=b, headers={"Origin": b}).status_code == 302
+    assert "אין דיסק מחובר" in c.get("/", base_url=b).get_data(as_text=True) and c.get("/", base_url="https://other.up.railway.app").status_code == 403
+    monkeypatch.setenv("RAILWAY_VOLUME_MOUNT_PATH", "/data"); assert A.data_folder() == "/data" and not A.no_disk()
+    assert "אין דיסק מחובר" not in c.get("/", base_url=b).get_data(as_text=True)
+
+def test_heartbeat_only_on_railway(tmp_path, monkeypatch):
+    import fund.service as S
+    sv = S.Service(Store(tmp_path), True); n = []; monkeypatch.setattr(S.requests, "head", lambda *a, **k: n.append(1))
+    monkeypatch.setattr(sv.stop, "wait", lambda s: len(n) >= 2); monkeypatch.delenv("RAILWAY_ENVIRONMENT_ID", raising=False)
+    sv._heartbeat(); assert not n
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT_ID", "e"); sv._heartbeat(); assert len(n) == 2
