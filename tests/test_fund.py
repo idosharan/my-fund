@@ -88,6 +88,23 @@ def test_constituents():
     assert len(P.parse_constituents(html, 95, 110)) == 100
     with pytest.raises(P.SourceError): P.parse_constituents("<table><tr><th>x</th></tr><tr><td>1</td></tr></table>", 95, 110)
 
+def test_universe_survives_moved_page(monkeypatch, tmp_path):
+    """ינואר 2027: טבלת Nasdaq 100 עברה לדף נפרד."""
+    page = lambda n, pre, h: f"<table><tr><th>{h}</th><th>ISIN</th><th>ICB Industry[2]</th></tr>" + "".join(
+        f"<tr><td>{pre}{chr(65+i//26)}{chr(65+i%26)}</td><td>1</td><td>Technology</td></tr>" for i in range(n)) + "</table>"
+    web = {"List_of_S%26P_500_companies": page(503, "S", "Symbol"), "List_of_NASDAQ-100_companies": page(101, "N", "Ticker")}
+    class Resp:
+        def __init__(s, t): s.text, s.status_code = t or "<table><tr><th>Year</th></tr><tr><td>1</td></tr></table>", 200
+    monkeypatch.setattr(P, "http", lambda u, *a, **k: Resp(web.get(u.split("/wiki/")[1])))
+    (tmp_path / "a").mkdir(); (tmp_path / "b").mkdir()
+    items, notes = P.us_universe(tmp_path / "a")
+    assert len(items) == 604 and not notes and items["NAA"]["sector"] == "Information Technology"
+    del web["List_of_NASDAQ-100_companies"]
+    items, notes = P.us_universe(tmp_path / "b")
+    assert len(items) == 503 and "Nasdaq 100" in notes[0] and not (tmp_path / "b" / "us_universe.json").exists()
+    web.clear()
+    with pytest.raises(P.SourceError): P.us_universe(tmp_path / "b")
+
 def test_key_never_in_errors(monkeypatch, tmp_path):
     def boom(*a, **k): raise P.requests.ConnectionError("https://eodhd.com/?api_token=SECRET")
     monkeypatch.setattr(P.requests, "get", boom); monkeypatch.setattr(P.time, "sleep", lambda *_: None)

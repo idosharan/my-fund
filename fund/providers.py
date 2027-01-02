@@ -72,26 +72,46 @@ def parse_constituents(html, lo, hi):
     raise SourceError("הרכב המדד לא זוהה בדף המקור")
 
 
+INDEXES = (("S&P 500", 480, 520, ("List_of_S%26P_500_companies",)),
+           ("Nasdaq 100", 95, 110, ("List_of_NASDAQ-100_companies", "Nasdaq-100")))
+ICB = {"Technology": "Information Technology", "Telecommunications": "Communication Services", "Basic Materials": "Materials"}
+
+
+def index_members(lo, hi, pages):
+    """הדף הראשון שיש בו טבלת הרכב תקינה. ויקיפדיה מעבירה לפעמים את הטבלה בין דפים."""
+    err = None
+    for page in pages:
+        try:
+            r = http(f"https://en.wikipedia.org/wiki/{page}")
+            if r.status_code != 200:
+                raise SourceError(f"ויקיפדיה: שגיאה {r.status_code}")
+            return parse_constituents(r.text, lo, hi)
+        except (SourceError, ValueError) as e:
+            err = e
+    raise SourceError(str(err))
+
+
 def us_universe(cache):
-    """S&P 500 ו-Nasdaq 100 מוויקיפדיה, נשמר לשבוע. כשל: משתמשים ברשימה השמורה ומדווחים."""
+    """S&P 500 ו-Nasdaq 100 מוויקיפדיה, נשמר לשבוע. כשל: רשימה שמורה, ואם אין, המדד שכן נקרא. תמיד מדווחים."""
     import json
     f, notes, res = cache / "us_universe.json", [], {}
     old = json.loads(f.read_text("utf-8")) if f.exists() else None
     if old and time.time() - old["at"] < 7 * 86400:
         return old["items"], notes
-    try:
-        for page, lo, hi in (("List_of_S%26P_500_companies", 480, 520), ("Nasdaq-100", 95, 110)):
-            r = http(f"https://en.wikipedia.org/wiki/{page}")
-            if r.status_code != 200:
-                raise SourceError(f"ויקיפדיה: שגיאה {r.status_code}")
-            for k, v in parse_constituents(r.text, lo, hi).items():
-                res.setdefault(k, v)
+    for name, lo, hi, pages in INDEXES:
+        try:
+            for k, v in index_members(lo, hi, pages).items():
+                res.setdefault(k, {**v, "sector": ICB.get(v["sector"], v["sector"])})
+        except SourceError as e:
+            notes.append(f"הרכב {name} לא נקרא ({e})")
+    if not notes:
         f.write_text(json.dumps({"at": time.time(), "items": res}, ensure_ascii=False), "utf-8")
         return res, notes
-    except (SourceError, ValueError, ImportError) as e:
-        if old:
-            return old["items"], [f"הרכב המדדים לא עודכן ({e}), משתמש ברשימה שמורה"]
-        raise SourceError(f"אין הרכב מדדים לארה\"ב: {e}") from None
+    if old:
+        return old["items"], [*notes, "משתמש ברשימת המדדים השמורה"]
+    if res:
+        return res, [*notes, "המדד הזה לא נסרק בריצה הזו"]
+    raise SourceError("אין הרכב מדדים לארה\"ב: " + ". ".join(notes))
 
 
 # ---------- ארה"ב
