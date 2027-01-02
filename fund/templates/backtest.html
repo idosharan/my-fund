@@ -1,7 +1,7 @@
 {% extends "base.html" %}{% block title %}מבחן{% endblock %}
 {% macro pc(x, d=1) %}<span dir="ltr">{{ ('%.' ~ d ~ 'f')|format(x*100) }}%</span>{% endmacro %}
 {% macro how(x) %}{{ X[x.exit] }}{{ ', קונים רק כשהשוק מעל ממוצע 200' if x.regime }}{% endmacro %}
-{% macro row(name, a, b, strong=false) %}<tr><td>{% if strong %}<b>{{ name }}</b>{% else %}{{ name }}{% endif %}<td>{{ pc(b.cagr) }}<td>{{ pc(b.dd) }}<td>{{ '%.2f'|format(b.sharpe) }}<td>{{ pc(a.cagr) }}<td>{{ pc(a.dd) }}</tr>{% endmacro %}
+{% macro row(name, a, b, strong=false) %}<tr><td>{% if strong %}<b>{{ name }}</b>{% else %}{{ name }}{% endif %}<td>{{ pc(b.cagr) }}<td>{{ pc(b.dd) }}<td><span dir="ltr">{{ '%.2f'|format(b.sharpe) }}</span><td>{{ pc(a.cagr) }}<td>{{ pc(a.dd) }}</tr>{% endmacro %}
 {% block body %}<div class="bar"><div><h1>{% if r and not running %}{% set ok = r.picks|selectattr('passed')|list %}{{ 'אף שיטה לא עברה את המבחן' if not ok else ('שיטה אחת עברה את המבחן' if ok|length==1 else '%d שיטות עברו את המבחן'|format(ok|length)) }}{% else %}מבחן על נתוני עבר{% endif %}</h1>
 <p>האם הכללים היו מנצחים החזקה פשוטה של S&amp;P 500, אחרי עלויות?</p></div>
 <form method="post"><button{% if running %} disabled{% endif %}>{{ 'הרץ שוב' if r else 'הרץ את המבחן' }}</button></form></div>
