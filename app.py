@@ -1,6 +1,6 @@
 """הפעלה: python app.py  (דמו: python app.py --demo). בשרת: CLOUD=1 ו-APP_PASSWORD."""
 import hashlib, hmac, io, json, logging, os, re, secrets, sqlite3, sys, tempfile, threading, time, webbrowser, zipfile
-from datetime import timedelta
+from datetime import date, timedelta
 from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from flask import Flask, abort, flash, jsonify, redirect, render_template, request, send_file, session, url_for
@@ -127,7 +127,7 @@ def create(store, demo, cloud=False):
 
     @app.context_processor
     def common():
-        return {"demo": demo, "cloud": cloud, "locked": bool(password), "no_disk": no_disk(), "busy": svc.status if svc.busy.locked() else ""}
+        return {"demo": demo, "cloud": cloud, "locked": bool(password), "no_disk": no_disk(), "busy": (svc.status or svc.bt_status or "מעדכן את הטווח הבינוני") if svc.working() else ""}
 
     def num(name, lo=0.0, hi=1e12, blank=None):
         raw = (request.form.get(name) or "").replace(",", "").strip()
@@ -161,21 +161,23 @@ def create(store, demo, cloud=False):
         if r and f and f["id"] < r["id"]:
             f = None
         choice = {x["id"]: x["stl_choice"] for x in store.q("SELECT id,stl_choice FROM recs")}
-        return render_template("today.html", r=r, f=f, choice=choice, page="today")
+        rows, risk, _ = svc.holdings_view()
+        notes = [(h["label"] or h["ticker"], n) for h in rows for n in h["order_notes"] if "מכסה" not in n]
+        return render_template("today.html", r=r, f=f, choice=choice, picks=svc.picks(), calm=(svc.medium_report()[0] or {}).get("calm", True), risk=risk, orders=notes, page="today")
 
     @app.post("/run")
     def run():
-        if svc.busy.locked():
+        if svc.working():
             flash("ריצה כבר פועלת", "bad")
         else:
             svc.status = "מתחיל"
-            threading.Thread(target=svc.run, daemon=True).start()
+            threading.Thread(target=svc.cycle, daemon=True).start()
             threading.Event().wait(.3)
         return redirect(url_for("today"))
 
     @app.get("/status")
     def status():
-        return jsonify(busy=svc.busy.locked(), text=svc.status)
+        return jsonify(busy=svc.working(), text=svc.status)
 
     @app.route("/backtest", methods=["GET", "POST"])
     def backtest():
@@ -239,15 +241,26 @@ def create(store, demo, cloud=False):
                 t, q = ticker(), num("qty", .0001)
                 if q is None:
                     raise ValueError("חסרה כמות")
-                store.x("INSERT INTO holdings(ticker,market,qty,cost,stop,bought) VALUES(?,?,?,?,?,?) ON CONFLICT(ticker) DO UPDATE SET "
-                        "market=excluded.market,qty=excluded.qty,cost=excluded.cost,stop=excluded.stop,bought=excluded.bought",
-                        t, market(), q, num("cost"), num("stop"), request.form.get("bought") or None)
+                day = lambda k: date.fromisoformat(request.form[k]).isoformat() if request.form.get(k) else None
+                row = {"ticker": t, "market": market(), "qty": q, "cost": num("cost"), "stop": num("stop"), "bought": day("bought"),
+                       "label": (request.form.get("label") or "").strip()[:60] or None, "keep": int(bool(request.form.get("keep"))),
+                       "lev": num("lev", 1, 5, 1.0), "stl_limit": num("stl_limit"), "stl_qty": num("stl_qty"), "stl_until": day("stl_until"),
+                       "last": num("last")}
+                if row["stl_limit"] and (not row["stop"] or row["stl_limit"] > row["stop"]):
+                    raise ValueError("מחיר המימוש צריך להיות שווה לסטופ או נמוך ממנו")
+                if (row["stl_qty"] or 0) > q:
+                    raise ValueError("כמות הפקודה גדולה מהאחזקה")
+                old = store.q("SELECT last,last_at FROM holdings WHERE ticker=?", t)
+                row["last_at"] = (old[0]["last_at"] if old and old[0]["last"] == row["last"] else date.today().isoformat()) if row["last"] else None
+                cols = list(row)
+                store.x(f"INSERT INTO holdings({','.join(cols)}) VALUES({','.join('?' * len(cols))}) ON CONFLICT(ticker) DO UPDATE SET "
+                        + ",".join(f"{c}=excluded.{c}" for c in cols if c != "ticker"), *row.values())
             except ValueError as e:
                 return bad(e, "portfolio")
             return redirect(url_for("portfolio"))
-        r = svc.latest("scan")
-        return render_template("portfolio.html", rows=store.q("SELECT * FROM holdings ORDER BY ticker"),
-                               adv={p["ticker"]: p for p in (r or {}).get("portfolio", [])}, page="portfolio")
+        rows, risk, blank = svc.holdings_view()
+        e = next((h for h in rows if str(h["id"]) == request.args.get("edit")), {})
+        return render_template("portfolio.html", rows=rows, risk=risk, blank=blank, e=e, cur="₪" if store.settings()["currency"] == "ILS" else "$", page="portfolio")
 
     @app.post("/delete/<table>/<int:i>")
     def delete(table, i):
@@ -267,7 +280,7 @@ def create(store, demo, cloud=False):
         if request.method == "POST":
             try:
                 old, new = store.settings(), {}
-                new["equity"] = num("equity", blank=0.0)
+                new["equity"], new["cash"] = num("equity", blank=0.0), num("cash")
                 new["currency"] = "USD" if request.form.get("currency") == "USD" else "ILS"
                 new["risk_pct"] = num("risk_pct", .1, 5, 1.0)
                 new["max_position_pct"] = num("max_position_pct", 1, 100, 10.0)

@@ -24,7 +24,7 @@ def metrics(h):
         "sma50": float(c.iloc[-50:].mean()), "sma200": float(c.iloc[-200:].mean()),
         "sma20": float(c.iloc[-20:].mean()), "atr": float(tr.iloc[-14:].mean()),
         "avg_vol": float(v.iloc[-21:-1].mean()), "last_vol": float(v.iloc[-1]),
-        "turnover": float((c * v).iloc[-20:].mean()),
+        "turnover": float((c * v).iloc[-20:].mean()), "top": float(c.iloc[-63:].max()),
         "r3": ret(63), "r6": ret(126), "r12": ret(250),
     }
 
@@ -121,11 +121,13 @@ def size_and_stl(ticker, market, price, atr, s, fx, ctx):
         caps = [by_risk, max(room, 0) / (price * fx)]
         if ctx.get("sector_known"):
             caps.append(max(eq * s["max_sector_pct"] / 100 - ctx.get("sector_value", 0), 0) / (price * fx))
+        if ctx.get("cash_cap") is not None:
+            caps.append(ctx["cash_cap"] / (price * fx))
         else:
             out["notes"].append("הסקטור לא ידוע, מגבלת הסקטור לא נבדקה")
         out["qty"] = int(min(caps))
         if out["qty"] < 1 and not out["veto"]:
-            out["veto"] = "מגבלות הסיכון לא משאירות מקום אפילו ליחידה אחת"
+            out["veto"] = "מגבלות הסיכון והכסף הפנוי לא משאירים מקום אפילו ליחידה אחת"
         out["cost"] = round(out["qty"] * price * fx, 2)
         out["max_loss"] = round(out["qty"] * risk * fx, 2)
     elif eq > 0:
@@ -136,13 +138,58 @@ def size_and_stl(ticker, market, price, atr, s, fx, ctx):
     return out
 
 
-def stl_order(ticker, market, qty, trigger):
+def stl_order(ticker, market, qty, trigger, limit=None, until=None):
     unit = "אגורות" if market == "TA" else "$"
     he = f"{qty:g}" if qty else "מספר ה"
     n = f"{qty:g}" if qty else "[QTY]"
     return {"side": "SELL", "type": "STOP", "ticker": ticker, "qty": qty, "trigger": trigger, "tif": "GTC", "unit": unit,
-            "text": f"SELL {n} {ticker} STOP {trigger:g} GTC",
-            "explain": f"מכירה של {he + ' ' if qty else he}יחידות {ticker} אם המחיר יורד ל-{trigger:,.2f} {unit} או פחות, בתוקף עד ביטול"}
+            "text": f"SELL {n} {ticker} STOP {trigger:g}" + (f" LIMIT {limit:g}" if limit else "") + (f" UNTIL {until}" if until else " GTC"),
+            "explain": f"מכירה של {he + ' ' if qty else he}יחידות {ticker} אם המחיר יורד ל-{trigger:,.2f} {unit} או פחות" + (f", במחיר {limit:,.2f} ומעלה" if limit else "") + (f", בתוקף עד {until}" if until else ", בתוקף עד ביטול")}
+
+
+TRAIL_ATR = 5.0
+CRASH = 0.10
+
+
+def trailing_stop(m, market, hold, price):
+    """סטופ עולה לאחזקה: 5 ATR מתחת לסגירה הגבוהה ב-63 ימי מסחר. אף פעם לא מתחת לסטופ שכבר נקבע. None אם אין מה להעלות."""
+    new = tick(m["top"] - TRAIL_ATR * m["atr"], market)
+    return new if 0 < new < price and new > (hold.get("stop") or 0) * 1.005 else None
+
+
+def order_notes(hold, today, price=None):
+    """מה חסר בפקודה שכבר נמצאת בבנק. today: date."""
+    from datetime import date
+    out = []
+    if hold.get("stl_until"):
+        days = (date.fromisoformat(hold["stl_until"]) - today).days
+        if days < 0:
+            out.append("פקודת ה-STL פגה. צריך להזין אותה מחדש בבנק")
+        elif days <= 3:
+            out.append(f"פקודת ה-STL פגה {'היום' if days == 0 else 'מחר' if days == 1 else f'בעוד {days} ימים'}. חדש אותה בבנק")
+    if hold.get("stop") and hold.get("stl_qty") and hold["stl_qty"] < hold["qty"]:
+        out.append(f"הפקודה מכסה {hold['stl_qty']:g} מתוך {hold['qty']:g} יחידות")
+    if hold.get("stl_limit") and price and price < hold["stl_limit"]:
+        out.append("המחיר כבר מתחת למחיר המימוש, ולכן ייתכן שהפקודה לא בוצעה")
+    return out
+
+
+def exposure(rows):
+    """rows: [{value, lev}]. כמה שקלים בשוק עומדים מאחורי כל שקל בניירות, ומה קורה בירידה של 10% ביום אחד."""
+    total = sum(r["value"] for r in rows)
+    if total <= 0:
+        return None
+    gross = sum(r["value"] * (r["lev"] or 1) for r in rows)
+    lev = sum(r["value"] for r in rows if (r["lev"] or 1) > 1)
+    return {"total": total, "ratio": gross / total, "lev_share": lev / total, "crash": gross * CRASH, "crash_pct": gross * CRASH / total}
+
+
+def holding_action(m, b, hold, weight, s):
+    """אחזקה שסומנה 'לא למכור' לא מקבלת המלצת מכירה. הסיכון עדיין מוצג."""
+    a, why, change = portfolio_action(m, b, hold, weight, s)
+    if hold.get("keep") and a in ("למכור", "לצמצם"):
+        return "לא למכור", f"לפי בקשתך. לידיעה: {why}", change
+    return a, why, change
 
 
 def portfolio_action(m, b, hold, weight, s):

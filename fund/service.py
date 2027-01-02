@@ -30,6 +30,7 @@ class Service:
         self.stop = threading.Event()
         f = store.dir / "pending.json"
         self.pending = json.loads(f.read_text()) if f.exists() else []
+        self.closes = {}
         self.bt_busy, self.bt_status = threading.Lock(), ""
         if self.bt_file("running").exists():
             self.bt_file("running").unlink()
@@ -51,14 +52,59 @@ class Service:
         f, c = self.s.dir / "paper-report.json", self.s.dir / "paper.json"
         return json.loads(f.read_text("utf-8")) if f.exists() else None, json.loads(c.read_text("utf-8")) if c.exists() else None
 
+    @staticmethod
+    def cash_cap(st):
+        """הכסף הפנוי מתחלק שווה בין חמש קניות, כדי שהמניה הראשונה לא תבלע את הכול."""
+        return None if st.get("cash") is None else max(st["cash"], 0) / 5
+
+    def picks(self, n=5):
+        """המלצות הקנייה לטווח בינוני: בלי מה שנפסל בכללי הסיכון או אצל הצוות האדום."""
+        rep, _ = self.medium_report()
+        if not rep:
+            return []
+        known = self.known({i["ticker"] for i in rep["candidates"]})
+        out = [{**i, "ai": known.get(i["ticker"])} for i in rep["candidates"] if not i.get("veto")]
+        return [i for i in out if not (i["ai"] and i["ai"]["verdict"] == "fail")][:n]
+
+    def cycle(self, kind="scan"):
+        """סריקה, ואחריה עדכון הטווח הבינוני ושליחה אחת נוספת לצוות האדום."""
+        self.run(kind)
+        if kind == "scan" and not self.demo:
+            self.medium_update()
+            try:
+                self.request_research("medium")
+            except SourceError as e:
+                log.warning("research: %s", e)
+
+    def working(self):
+        return self.busy.locked() or self.bt_busy.locked()
+
+    def holdings_view(self):
+        """האחזקות עם שווי, משקל ואזהרות על הפקודות. המחיר מהסריקה האחרונה, ואם אין, המחיר שהוזן ידנית."""
+        r, st = self.latest("scan") or {}, self.s.settings()
+        adv, rows = {p["ticker"]: p for p in r.get("portfolio", [])}, []
+        today = datetime.now(IL).date()
+        for h in self.s.q("SELECT * FROM holdings ORDER BY keep DESC, ticker"):
+            a = adv.get(h["ticker"]) or {}
+            p = a.get("price") or h["last"]
+            fx = self.rate(h["market"], st["currency"], r.get("usdils"))
+            rows.append({**h, "adv": a, "price": p, "manual": not a.get("price") and bool(h["last"]), "value": p * h["qty"] * fx if p and fx else None,
+                         "gain": p / h["cost"] - 1 if p and h["cost"] else None, "order_notes": E.order_notes(h, today, p),
+                         "order": E.stl_order(h["ticker"], h["market"], h["stl_qty"] or h["qty"], h["stop"], h["stl_limit"], h["stl_until"]) if h["stop"] else None})
+        risk = E.exposure([x for x in rows if x["value"]])
+        for x in rows:
+            x["weight"] = x["value"] / risk["total"] if risk and x["value"] else None
+        return rows, risk, [x["label"] or x["ticker"] for x in rows if not x["value"]]
+
     def medium_update(self, now=None):
         """אחרי סריקת הבוקר: מועמדות לפי הסגירה האחרונה, לפני שהמסחר בארה"ב נפתח."""
         if self.demo or not (self.s.dir / "paper.json").exists() or not self.bt_busy.acquire(blocking=False):
             return
         try:
-            rep = self._medium(now or datetime.now(timezone.utc), lambda t: None)
-            if rep["candidates"] or rep["buying"]:
-                self.notify("טווח בינוני, בניסיון: " + ", ".join(i["ticker"] for i in rep["candidates"]) + "\nפרטים ו-STL באפליקציה. מחקר אוטומטי, לא ייעוץ השקעות.")
+            self._medium(now or datetime.now(timezone.utc), lambda t: None)
+            if (best := self.picks()):
+                self.notify("המלצות לטווח בינוני, בניסיון:\n" + "\n".join(
+                    f"{i['ticker']} ב-{E.fmt(i['price'])} $, כמות {i['qty'] or 'לא חושבה'}, STL: {i['stl']['text']}" for i in best) + "\nמחקר אוטומטי, לא ייעוץ השקעות.")
         except (SourceError, ValueError) as e:
             log.warning("medium: %s", e)
         except Exception:
@@ -89,7 +135,7 @@ class Service:
         value, sector, mine = {}, {}, []
         for h in self.s.q("SELECT * FROM holdings WHERE market='US' ORDER BY ticker"):
             x = state.get(h["ticker"])
-            mine.append({"ticker": h["ticker"], "state": None if not x else "weak" if x["weak"] else "ok", "price": x and x["price"]})
+            mine.append({"ticker": h["ticker"], "keep": bool(h["keep"]), "state": None if not x else "weak" if x["weak"] else "ok", "price": x and x["price"]})
             if x and rate:
                 value[h["ticker"]] = x["price"] * h["qty"] * rate
                 k = conf["sectors"].get(h["ticker"])
@@ -99,7 +145,7 @@ class Service:
         for i in rep["candidates"]:
             e = earn.get(i["ticker"])
             r = E.size_and_stl(i["ticker"], "US", i["price"], i["atr"], {**st, "stop_atr": M.STOP_ATR}, rate, {
-                "drawdown": down, "held_value": value.get(i["ticker"], 0), "sector_value": sector.get(i["sector"], 0), "sector_known": bool(i["sector"]),
+                "cash_cap": self.cash_cap(st), "drawdown": down, "held_value": value.get(i["ticker"], 0), "sector_value": sector.get(i["sector"], 0), "sector_known": bool(i["sector"]),
                 "earnings_days": int(np.busday_count(now.astimezone(NY).date(), e)) if e else None, "earnings_known": bool(earn)})
             i.update({k: r.get(k) for k in ("stop", "qty", "cost", "max_loss", "stl", "veto", "notes")})
         rep.update(at=now_iso(), notes=notes, mine=mine, currency=st["currency"])
@@ -194,12 +240,14 @@ class Service:
         rs, todo = self.reports(), {}
         near = [x for r in rs for x in r["all_near"] if x["kind"] in ("unverified", "near")]
         done = self.known({x["ticker"] for x in near})
-        for i in [x for r in rs for x in r["buys"]] + [x for r in rs for x in r["watch"]] + near:
+        medium = [{**x, "market": "US", "unit": "$", "kind_he": "מהחזקות ביותר בחצי שנה עד שנה, לטווח בינוני", "as_of": f"סגירת {x['signal_day']}", "source": "Alpaca"}
+                  for x in self.picks(3)]
+        for i in [x for r in rs for x in r["buys"]] + medium + [x for r in rs for x in r["watch"]] + near:
             if not i.get("ai") and i["ticker"] not in done and i["sector"] != "תעודת סל":
                 todo.setdefault(i["ticker"], {k: i.get(k) for k in RS.FIELDS})
         items = list(todo.values())[:self.s.settings()["ai_max"]]
         names = {x["ticker"] for x in items}
-        if kind == "followup" and names <= {t for p in self.pending for t in p["tickers"]}:
+        if kind != "scan" and names <= {t for p in self.pending for t in p["tickers"]}:
             return  # הכול כבר אצל Claude, לא מחליפים לו את התור באמצע
         q = {"id": now_iso(), "items": items}
         box.write("queue.json", q)
@@ -239,6 +287,9 @@ class Service:
             a = i["ai"]
             L.append(f"\n{i['ticker']}: {i['signal'] if i.get('rec_id') else 'למעקב'}, עמידות {a['strength']}/10\nבעד: {a['bull']}\nנגד: {a['bear']}\nלבדוק: {a['check']}")
             self.s.brain_note(i, self.demo)
+        for t in sorted(set(found) - set(hits)):
+            a = found[t]
+            L.append(f"\n{t}, טווח בינוני: {RS.VERDICTS[a['verdict']]}, עמידות {a['strength']}/10\nבעד: {a['bull']}\nנגד: {a['bear']}\nלבדוק: {a['check']}")
         miss = sorted(set(p["tickers"]) - set(found))
         if miss:
             L.append("\nלא נחקרו: " + ", ".join(miss))
@@ -291,6 +342,7 @@ class Service:
         if bad:
             notes.append(f"{len(bad)} ניירות בלי נתונים: {', '.join(bad[:6])}")
         ms = {t: m for t, h in hist.items() if (m := E.metrics(h))}
+        self.closes.update({t: float(hist[t].close.iloc[-1]) for t in held if t in hist and t not in ms and len(hist[t])})
         if not ms:
             raise SourceError("לא התקבלה היסטוריית מחירים")
         newest = max(m["date"] for m in ms.values())
@@ -356,7 +408,7 @@ class Service:
     def _run(self, kind, now):
         st = self.s.settings()
         notes, items, markets, holds = [], [], {}, {h["ticker"]: h for h in self.s.q("SELECT * FROM holdings")}
-        only = None
+        only, self.closes = None, {}   # closes: אחזקות שנסחרות מעט מדי זמן לניתוח, אבל יש להן מחיר
         if kind == "followup":
             only = {x["ticker"]: x for x in (self.latest("scan") or {}).get("all_near", [])}
             if not only:
@@ -397,10 +449,10 @@ class Service:
         value, sector = {}, {}
         for t, h in holds.items():
             r = self.rate(h["market"], st["currency"], usdils)
-            p = by[t]["price"] if t in by else None
+            p = by[t]["price"] if t in by else self.closes.get(t) or h["last"]
             if p and r:
                 value[t] = p * h["qty"] * r
-                sec = by[t]["sector"]
+                sec = by[t]["sector"] if t in by else None
                 sector[sec] = sector.get(sec, 0) + value[t]
         dd = 0.0
         if st["equity"] > 0:
@@ -413,7 +465,7 @@ class Service:
             days = int(np.busday_count(now.astimezone(NY).date(), e)) if e else None
             is_etf = i["sector"] == "תעודת סל"  # קרן מפוזרת לא נספרת במגבלת הסקטור
             r = E.size_and_stl(i["ticker"], i["market"], i["price"], i["atr"], st, self.rate(i["market"], st["currency"], usdils), {
-                "drawdown": dd, "held_value": value.get(i["ticker"], 0), "sector_value": 0 if is_etf else sector.get(i["sector"], 0) + planned,
+                "cash_cap": self.cash_cap(st), "drawdown": dd, "held_value": value.get(i["ticker"], 0), "sector_value": 0 if is_etf else sector.get(i["sector"], 0) + planned,
                 "sector_known": bool(i["sector"]), "earnings_days": days,
                 "earnings_known": is_etf or (i["market"] == "US" and earn_ok) or self.demo})
             i.update({k: r.get(k) for k in ("stop", "target", "qty", "cost", "max_loss", "stl")})
@@ -455,22 +507,30 @@ class Service:
         port = []
         for t, h in holds.items():
             if t not in by:
-                port.append({"ticker": t, "action": "אין נתון", "why": "לא התקבל מחיר מהמקור", "change": "", "qty": h["qty"]})
+                c = self.closes.get(t)
+                port.append({"ticker": t, "action": "לא למכור" if h["keep"] else "אין ניתוח" if c or h["last"] else "אין נתון", "change": "", "qty": h["qty"], "price": c,
+                             "why": "נסחרת פחות מ-210 ימי מסחר, מעט מדי לניתוח מגמה" if c else
+                                    "אין מקור נתונים לנייר הזה, המחיר הוזן ידנית" if h["last"] else "לא התקבל מחיר מהמקור"})
                 continue
             i, d = by[t], by[t]["_raw"]
             w = value[t] / st["equity"] if st["equity"] > 0 and t in value else None
-            a, why, ch = E.portfolio_action(d["m"], {"price": i["price"], "kind": i["kind"], "level": i["level"]}, h, w, st)
+            a, why, ch = E.holding_action(d["m"], {"price": i["price"], "kind": i["kind"], "level": i["level"]}, h, w, st)
             port.append({"ticker": t, "market": h["market"], "action": a, "why": why, "change": ch, "qty": h["qty"], "price": i["price"],
                          "gain": i["price"] / h["cost"] - 1 if h["cost"] else None, "weight": w,
-                         "stl": E.stl_order(t, h["market"], h["qty"], h["stop"] or i["stop"]) if a in ("להחזיק", "לחזק", "לצמצם") else None,
-                         "stl_mine": bool(h["stop"])})
+                         "stl": E.stl_order(t, h["market"], h["qty"], i["stop"]) if not h["stop"] and not h["keep"] and a in ("להחזיק", "לחזק", "לצמצם") else None,
+                         "raise_to": None if h["keep"] else E.trailing_stop(d["m"], h["market"], h, i["price"])})
+        etfs = sorted((i for i in items if i["sector"] == "תעודת סל" and i["market"] == "US"), key=lambda i: -i["rs"])
+        up = lambda i: i["price"] > i["_raw"]["m"]["sma50"] > i["_raw"]["m"]["sma200"]
+        etfs = [{k: i[k] for k in ("ticker", "price", "unit", "rs", "stl", "as_of")} | {"up": up(i)}
+                for i in [x for x in etfs if up(x)][:5] + [x for x in etfs if x["ticker"] in ("IBB", "XBI") and x not in [y for y in etfs if up(y)][:5]]]
         for i in items:
             i.pop("_raw", None)
+        self.holding_alerts(holds, port)
         for i in broke:  # ההתראה יוצאת מיד, לפני המחקר
             self.breakout_alert(i, i["ticker"] in taken)
         rep = {"at": now_iso(), "kind": kind, "demo": self.demo, "ai": self.research_on(), "markets": markets, "notes": notes, "buys": buys, "watch": watch,
                "breakouts": sorted(broke, key=lambda i: (i["kind"] != "confirmed", -i["score"])), "near": near[:12],
-               "all_near": near[:60] + broke, "rejected": rejected, "portfolio": port, "currency": st["currency"]}
+               "all_near": near[:60] + broke, "rejected": rejected, "portfolio": port, "etfs": etfs, "usdils": usdils, "currency": st["currency"]}
         if not self.demo:
             RS.apply(rep, self.known({i["ticker"] for i in buys + watch}))
         rid = self.s.x("INSERT INTO runs(at,kind,demo,report) VALUES(?,?,?,?)", rep["at"], kind, int(self.demo),
@@ -507,6 +567,23 @@ class Service:
         return {**json.loads(r[0]["report"]), "id": r[0]["id"]} if r else None
 
     # --- הודעות
+    def holding_alerts(self, holds, port):
+        """תזכורת לפני שפקודה פגה, והצעה להעלות סטופ. כל אחת נשלחת פעם אחת."""
+        today, adv = datetime.now(IL).date(), {p["ticker"]: p for p in port}
+        for t, h in holds.items():
+            name = h["label"] or t
+            for n in E.order_notes(h, today):
+                if "פגה" in n:
+                    aid = self.s.alert(t, f"stl-until-{h['stl_until']}-{'late' if 'צריך' in n else 'soon'}", f"{name}: {n}", self.demo)
+                    if aid:
+                        self.notify(f"{name}: {n}", aid)
+            new = adv.get(t, {}).get("raise_to")
+            if new:
+                txt = f"{name}: אפשר להעלות את הסטופ ל-{E.fmt(new)}" + (f" (עכשיו {E.fmt(h['stop'])})" if h["stop"] else "")
+                aid = self.s.alert(t, "raise-stop", txt, self.demo, days=7)
+                if aid:
+                    self.notify(txt, aid)
+
     def breakout_alert(self, i, bought=False):
         vol = "נפח לא אומת" if i["rel_vol"] is None else f"נפח פי {i['rel_vol']:.1f} מהרגיל"
         if bought:
@@ -531,7 +608,7 @@ class Service:
             L.append("\nלמעקב: " + "; ".join(f"{i['ticker']} (חסר: {i['missing'] or 'ציון'})" for i in r["watch"]))
         if not r["breakouts"]:
             L.append("אין פריצות כרגע.")
-        act = [p for p in r["portfolio"] if p["action"] not in ("להחזיק",)]
+        act = [p for p in r["portfolio"] if p["action"] not in ("להחזיק", "לא למכור", "אין ניתוח")]
         if act:
             L.append("\nהתיק: " + "; ".join(f"{p['ticker']} {p['action']}" for p in act))
         bad = [m["text"] for m in r["markets"].values() if not m["ok"]]
@@ -680,9 +757,7 @@ class Service:
                         break
                     done = {x for x in done if x[:10] >= k[:10]} | {k}
                     f.write_text(json.dumps(sorted(done)))
-                    self.run(kind)
-                    if kind == "scan":
-                        self.medium_update()
+                    self.cycle(kind)
             except Exception:
                 log.exception("scheduler")
 

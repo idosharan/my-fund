@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get("FUND_DATA", ROOT / "data"))
 
 DEFAULTS = {
-    "equity": 0.0, "currency": "ILS", "risk_pct": 1.0, "max_position_pct": 10.0,
+    "equity": 0.0, "cash": None, "currency": "ILS", "risk_pct": 1.0, "max_position_pct": 10.0,
     "max_sector_pct": 25.0, "stop_atr": 2.0, "min_score": 70, "max_buys": 5,
     "min_turnover_usd": 5_000_000, "min_turnover_ils": 2_000_000,
     "ai_max": 5,
@@ -28,6 +28,11 @@ CREATE TABLE IF NOT EXISTS equity_log(at TEXT, demo INT, equity REAL);
 """
 
 
+# label שם לתצוגה, keep לא למכור, lev מינוף, stl_* הפקודה שכבר נמצאת בבנק, last מחיר שהוזן ידנית
+HOLDING_EXTRA = {"label": "TEXT", "keep": "INT DEFAULT 0", "lev": "REAL DEFAULT 1", "stl_limit": "REAL", "stl_qty": "REAL",
+                 "stl_until": "TEXT", "last": "REAL", "last_at": "TEXT"}
+
+
 def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -41,6 +46,10 @@ class Store:
         self.db = sqlite3.connect(self.dir / "fund.db", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        have = {r["name"] for r in self.db.execute("PRAGMA table_info(holdings)")}
+        for k, t in HOLDING_EXTRA.items():  # עמודות שנוספו אחרי שכבר היו אחזקות שמורות
+            if k not in have:
+                self.db.execute(f"ALTER TABLE holdings ADD COLUMN {k} {t}")
         self.db.commit()
 
     def q(self, sql, *a):
