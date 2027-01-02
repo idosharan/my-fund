@@ -86,6 +86,14 @@ def yearly(dates, curve):
     return out
 
 
+def choose(grid):
+    """קודם השיטה שארבעת הצירופים שלה חזקים בממוצע, ואז הצירוף הטוב שלה. רק לפי 2017-2022.
+    הכלל הראשון בחר את הצירוף הבודד הטוב ביותר. הוא הוחלף ב-2.1.2027, אחרי שראינו שהצירוף ההוא קרס מ-2023."""
+    family = {e: float(np.mean([r["edge"] for r in grid if r["entry"] == e])) for e in ENTRIES}
+    top = max(family, key=family.get)
+    return dict(max((r for r in grid if r["entry"] == top), key=lambda r: r["edge"])), dict(max(grid, key=lambda r: r["edge"])), family
+
+
 def research(p, sec, s, test, bench, say):
     say("טווח בינוני: מחשב חוזק וסקטורים")
     f = features(p, sec, s["min_turnover_usd"])
@@ -101,7 +109,7 @@ def research(p, sec, s, test, bench, say):
                 h = [B.stats(*B.trade(p, sec, r, *w, s)) for w in halves]
                 grid.append({"entry": e, "exit": x, "regime": g, "halves": h, "edge": min(q["sharpe"] - z for q, z in zip(h, base)),
                              "test": B.stats(*B.trade(p, sec, r, *test, s))})
-    best = dict(max(grid, key=lambda r: r["edge"]))
+    best, first, family = choose(grid)
     best["why"] = B.verdict(best["test"], bench["spy"], bench["equal"])
     best["passed"] = not best["why"]
     args = best["entry"], best["exit"], best["regime"]
@@ -113,7 +121,7 @@ def research(p, sec, s, test, bench, say):
     days = p["dates"][a:b]
     rows = [yearly(days, c) for c in (mine, p["spy"][a:b] / p["spy"][a - 1], equal_curve(p, f["ok"], a, b))]
     best["years"] = [[y, *(r[y] for r in rows)] for y in rows[0]]
-    return {"grid": grid, "best": best, "base": base, "stop": STOP_ATR, "slide": SLIDE_ATR}
+    return {"grid": grid, "best": best, "first": first, "family": family, "base": base, "stop": STOP_ATR, "slide": SLIDE_ATR}
 
 
 # ---------- תיק הדמה והמועמדות להיום
@@ -129,6 +137,8 @@ def paper(bars, conf):
     f, old, m = features(p, sec, s["min_turnover_usd"]), B.features(p, s["min_turnover_usd"]), conf["method"]
     r = rules(f, m["entry"], m["exit"], m["regime"])
     runs = {"medium": r, "today": B.rules(old, "breakout", "target", False, s), "mix": B.rules(old, "all", "trail", False, s)}
+    if (q := conf.get("first")):
+        runs["first"] = rules(f, q["entry"], q["exit"], q["regime"])
     out, state = {}, {}
     for k, q in runs.items():
         st = {}

@@ -39,11 +39,12 @@ class Service:
     def freeze_paper(self, out, sectors, st):
         """נקבע פעם אחת. הרצה חוזרת של המבחן לא מחליפה שיטה באמצע, אחרת תיק הדמה לא מוכיח כלום."""
         f = self.s.dir / "paper.json"
-        if f.exists():
-            return
-        b = out["medium"]["best"]
+        if f.exists() and json.loads(f.read_text("utf-8")).get("rule") == 2:
+            return  # הקפאה מכלל הבחירה הראשון מוחלפת, לפני שנצבר בה אפילו יום אחד
+        b, first = out["medium"]["best"], out["medium"]["first"]
         keep = ("risk_pct", "max_position_pct", "max_sector_pct", "stop_atr", "min_score", "max_buys", "min_turnover_usd")
-        f.write_text(json.dumps({"freeze": out["test"][1], "method": {k: b[k] for k in ("entry", "exit", "regime")},
+        f.write_text(json.dumps({"rule": 2, "freeze": out["test"][1], "method": {k: b[k] for k in ("entry", "exit", "regime")},
+                                 "first": {k: first[k] for k in ("entry", "exit", "regime")},
                                  "settings": {k: st[k] for k in keep}, "sectors": sectors}, ensure_ascii=False), "utf-8")
 
     def medium_report(self):

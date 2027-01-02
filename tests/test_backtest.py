@@ -110,10 +110,14 @@ def test_full_run_through_app(tmp_path, monkeypatch):
     assert "הרץ את המבחן" in c.get("/backtest").text
     a.svc.backtest(datetime(2026, 1, 3, tzinfo=timezone.utc)); r, err = a.svc.bt_report(); assert not err, err
     assert len(r["grid"]) == 24 and len(r["picks"]) == 4 and r["stocks"] == 30 and r["test"][0] >= "2023" > r["dev"][1]
-    assert len(r["medium"]["grid"]) == 20 and r["medium"]["best"]["edge"] == max(x["edge"] for x in r["medium"]["grid"])
+    assert len(r["medium"]["grid"]) == 20 and r["medium"]["first"]["edge"] == max(x["edge"] for x in r["medium"]["grid"])
+    fam = r["medium"]["family"]; assert r["medium"]["best"]["entry"] == max(fam, key=fam.get)
     rep, conf = a.svc.medium_report(); assert conf["freeze"] == r["test"][1] and rep["days"] == 0 and rep["asof"] == conf["freeze"]
     st.x("INSERT INTO holdings(ticker,market,qty) VALUES('A01','US',5)"); st.save_settings({"equity": 50000.0, "currency": "USD"})
     monkeypatch.setattr(a.svc, "fx", lambda n: 3.5); a.svc.medium_update(datetime(2026, 1, 3, tzinfo=timezone.utc)); rep, c2 = a.svc.medium_report()
+    assert "first" in rep["results"]; old = {k: v for k, v in conf.items() if k != "rule"}; (tmp_path / "paper.json").write_text(json.dumps(old))
+    a.svc.freeze_paper(r, {"Z": "q"}, st.settings()); assert a.svc.medium_report()[1]["sectors"] == {"Z": "q"}                                    # הקפאה ישנה מוחלפת
+    a.svc.freeze_paper(r, {"Y": "q"}, st.settings()); assert a.svc.medium_report()[1]["sectors"] == {"Z": "q"}; (tmp_path / "paper.json").write_text(json.dumps(conf))  # חדשה לא
     assert c2 == conf and rep["mine"][0]["state"] in ("ok", "weak")
     for i in rep["candidates"]: assert i["stop"] == pytest.approx(i["price"] - 3 * i["atr"], abs=.02) and (i["veto"] or i["qty"] * (i["price"] - i["stop"]) <= 500.01)
     m = c.get("/medium").text; assert "תיק הדמה" in m and "A01" in m
