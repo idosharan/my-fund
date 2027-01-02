@@ -1,4 +1,5 @@
 """R2-D2: מקורות נתונים. כל ערך חוזר עם שעה ומקור. מקור שנכשל מדווח, אף פעם לא ממציאים נתון."""
+import json
 import io, os, re, time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -265,11 +266,26 @@ class Eodhd:
     def symbols(self):
         return self._get("exchange-symbol-list/TA")
 
+    def codes(self, tickers):
+        """מספר נייר ישראלי לסימול של הספק, לפי ה-ISIN: IL, תשע ספרות של מספר הנייר, וספרת ביקורת."""
+        nums = [t for t in tickers if t.isdigit()]
+        if not nums:
+            return {}
+        f = self.cache / "ta_isin.json"
+        if f.exists() and time.time() - f.stat().st_mtime < 7 * 86400:
+            by = json.loads(f.read_text("utf-8"))
+        else:
+            by = {x["Isin"][2:11]: x["Code"] for x in self.symbols() if re.fullmatch(r"IL\d{10}", str(x.get("Isin") or ""))}
+            if by:
+                f.write_text(json.dumps(by), "utf-8")
+        return {t: by[t.zfill(9)] for t in nums if t.zfill(9) in by}
+
     def universe(self, min_turnover_ils):
         """המניות והקרנות הנסחרות ביותר בתל אביב לפי מחזור. זה קירוב נזיל לת"א-125, לא ההרכב הרשמי."""
+        bulk = self._get("eod-bulk-last-day/TA", filter="extended")   # קודם, כי בחשבון חינמי זה נכשל ואסור לבזבז קריאות
         info = {x["Code"]: x for x in self.symbols()}
         out = {}
-        for b in self._get("eod-bulk-last-day/TA", filter="extended"):
+        for b in bulk:
             c, x = b.get("code"), info.get(b.get("code"), {})
             kind = str(x.get("Type") or b.get("type") or "")
             turn = float(b.get("close") or 0) / 100 * float(b.get("avgvol_50d") or 0)

@@ -20,8 +20,8 @@
 | --- | --- | --- |
 | ALPACA_KEY, ALPACA_SECRET | alpaca.markets, חשבון Paper | חינם |
 | FINNHUB_KEY | finnhub.io | חינם |
-| EODHD_KEY | eodhd.com, תל אביב | מנוי |
-| GITHUB_REPO, GITHUB_TOKEN | github.com, טוקן מוגבל לריפו הזה | חינם |
+| EODHD_KEY | eodhd.com, תל אביב. חשבון חינמי: מחירי האחזקות בלבד. מנוי: סריקת הבורסה | חינם או מנוי |
+| GITHUB_TOKEN | github.com, טוקן מוגבל לריפו הזה. ב-Railway שם הריפו מזוהה לבד, ובמקום אחר מוסיפים GITHUB_REPO | חינם |
 | TELEGRAM_TOKEN, TELEGRAM_CHAT_ID | BotFather ו-userinfobot | חינם |
 
 ## איך זה עובד

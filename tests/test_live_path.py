@@ -84,6 +84,28 @@ def test_10_15_uses_last_close_for_us(tmp_path, monkeypatch):
     sv.run("scan", t); r = sv.latest("scan"); assert not r.get("failed"), r
     assert "אין מחירים מהיום" in r["markets"]["US"]["text"] and not any(i["ticker"] == "SAB" and i["price"] == 200 for i in r["all_near"])
 
+def test_free_eodhd_prices_only_holdings(tmp_path, monkeypatch):
+    """חשבון חינמי: אין סריקת שוק, אבל האחזקות מקבלות מחיר לפי מספר הנייר, ולא הופכות להמלצות."""
+    t = datetime(2027, 1, 5, 10, 15, tzinfo=P.IL).astimezone(timezone.utc); sv, st, calls = go(tmp_path, monkeypatch, t); base = P.requests.get
+    def get(url, params=None, headers=None, timeout=None):
+        if "bulk" in url: r = R({}); r.status_code = 403; calls.append(url); return r
+        if "exchange-symbol-list" in url: calls.append(url); return R([{"Code": "LUMI", "Isin": "IL0099900012", "Type": "ETF"}, {"Code": "FUND", "Isin": "IL0099900020", "Type": "ETF"}])
+        return base(url, params, headers, timeout)
+    monkeypatch.setattr(P.requests, "get", get)
+    for n, last in (("9990001", 11000), ("9990002", 1), ("9990003", 50)): st.x("INSERT INTO holdings(ticker,market,qty,cost,last,lev) VALUES(?,'TA',10,9000,?,3)", n, last)
+    sv.run("scan", t); r = sv.latest("scan"); assert not r.get("failed"), r
+    assert r["markets"]["TA"]["ok"] and "האחזקות שלך" in r["markets"]["TA"]["text"] and not any("real-time" in u for u in calls)
+    p = {x["ticker"]: x for x in r["portfolio"]}; assert abs(p["9990001"]["price"] - 11000) < 1 and p["9990001"]["action"] != "אין ניתוח"
+    assert p["9990002"]["action"] == "אין ניתוח" and any("רחוק מאוד" in n for n in r["notes"])      # מחיר לא סביר נזרק
+    assert not {"9990001"} & {i["ticker"] for k in ("buys", "breakouts", "watch", "near", "rejected") for i in r[k]}
+    v = {h["ticker"]: h for h in sv.holdings_view()[0]}; assert not v["9990001"]["manual"] and v["9990003"]["manual"]
+    n = len(calls); sv.run("scan", t); assert not any("/eod/LUMI" in u or "symbol-list" in u for u in calls[n:])      # נשמר ליום, כדי לא לבזבז את המכסה
+
+def test_repo_name_from_railway(monkeypatch):
+    from fund import research as RS
+    monkeypatch.setenv("GITHUB_REPO", ""); monkeypatch.setenv("RAILWAY_GIT_REPO_OWNER", "me"); monkeypatch.setenv("RAILWAY_GIT_REPO_NAME", "fund"); monkeypatch.setenv("GITHUB_TOKEN", "x")
+    RS.default_repo(); assert RS.from_env().u.endswith("/me/fund")
+
 def test_missing_eodhd_still_scans_us(tmp_path, monkeypatch):
     t = datetime(2027, 1, 5, 16, 45, tzinfo=P.IL).astimezone(timezone.utc)
     sv, st, _ = go(tmp_path, monkeypatch, t); monkeypatch.setenv("EODHD_KEY", ""); sv.run("scan", t); r = sv.latest()

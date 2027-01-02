@@ -23,6 +23,7 @@ def env(k):
 
 class Service:
     def __init__(self, store, demo=False):
+        RS.default_repo()
         self.s, self.demo = store, demo
         self.busy = threading.Lock()
         self.status = ""
@@ -30,7 +31,7 @@ class Service:
         self.stop = threading.Event()
         f = store.dir / "pending.json"
         self.pending = json.loads(f.read_text()) if f.exists() else []
-        self.closes = {}
+        self.closes, self.ta_free = {}, False
         self.bt_busy, self.bt_status = threading.Lock(), ""
         if self.bt_file("running").exists():
             self.bt_file("running").unlink()
@@ -330,15 +331,31 @@ class Service:
             api = self.eodhd()
             if not api:
                 raise SourceError("תל אביב: חסר מפתח EODHD")
-            info, floor = (api.universe(st["min_turnover_ils"]) if only is None else {}), 0
+            info, floor = {}, 0
+            if only is None:
+                try:
+                    info = api.universe(st["min_turnover_ils"])
+                except SourceError as e:  # חשבון חינמי: בלי סריקת שוק, אבל אפשר למשוך את האחזקות אחת אחת
+                    if not held:
+                        raise
+                    log.warning("TA universe: %s", e)
+                    self.ta_free = True
         if only is not None:  # ריצת אימות: רק הניירות שהיו קרובים לפריצה, בלי למשוך שוב את כל היקום
             info = {t: {"sector": x["sector"], "name": x["name"]} for t, x in only.items() if x["market"] == market}
+        code = api.codes(held) if market == "TA" else {}
         for t in held:
-            info.setdefault(t, {"sector": None, "name": None})
-        want = list(info)
+            info[t] = info.pop(code.get(t, t), None) or {"sector": None, "name": None}
+        back = {v: k for k, v in code.items()}
+        want = [code.get(t, t) for t in info]
         if market == "US" and "SPY" not in want:
             want.append("SPY")
         hist, bad = api.daily(want, now)
+        hist, bad = {back.get(t, t): h for t, h in hist.items()}, [back.get(t, t) for t in bad]
+        if market == "TA":
+            for t, last in {h["ticker"]: h["last"] for h in self.s.q("SELECT ticker,last FROM holdings WHERE market='TA' AND last>0")}.items():
+                if t in hist and len(hist[t]) and not 1 / 3 < hist[t].close.iloc[-1] / last < 3:
+                    del hist[t]  # סימול אחר או שקלים במקום אגורות. עדיף בלי נתון מאשר נתון שגוי
+                    notes.append(f"{t}: המחיר מהספק רחוק מאוד מהמחיר שהזנת, ולכן לא נעשה בו שימוש")
         if bad:
             notes.append(f"{len(bad)} ניירות בלי נתונים: {', '.join(bad[:6])}")
         ms = {t: m for t, h in hist.items() if (m := E.metrics(h))}
@@ -357,7 +374,7 @@ class Service:
             bench = {k: float(np.nanmedian([m[k] if m[k] is not None else np.nan for m in ms.values()])) for k in ("r3", "r6", "r12")}
         ms = {t: m for t, m in ms.items() if t not in stale and (t in held or m["turnover"] >= floor)}
         try:
-            live = api.live(list(ms), now)
+            live = {} if market == "TA" and self.ta_free else {back.get(t, t): q for t, q in api.live([code.get(t, t) for t in ms], now).items()}
         except SourceError as e:
             live = {}
             notes.append(f"אין מחירים מהיום: {e}")
@@ -408,7 +425,7 @@ class Service:
     def _run(self, kind, now):
         st = self.s.settings()
         notes, items, markets, holds = [], [], {}, {h["ticker"]: h for h in self.s.q("SELECT * FROM holdings")}
-        only, self.closes = None, {}   # closes: אחזקות שנסחרות מעט מדי זמן לניתוח, אבל יש להן מחיר
+        only, self.closes, self.ta_free = None, {}, False   # closes: אחזקות שנסחרות מעט מדי זמן לניתוח, אבל יש להן מחיר
         if kind == "followup":
             only = {x["ticker"]: x for x in (self.latest("scan") or {}).get("all_near", [])}
             if not only:
@@ -440,7 +457,9 @@ class Service:
                            (f"מחירים מהיום ל-{live_n}" if live_n else "אין מחירים מהיום, הניתוח לפי הסגירה")}
             for t, d in data.items():
                 b = E.breakout(d["m"], d["live"]["price"] if d["live"] else None, d["rel_vol"])
-                items.append(self.item(t, mk, d, b, ranks.get(t, 0), now))
+                items.append({**self.item(t, mk, d, b, ranks.get(t, 0), now), "held_only": mk == "TA" and self.ta_free})
+            if mk == "TA" and self.ta_free:
+                markets[mk]["text"] = f"נבדקו {len(data)} מהאחזקות שלך, לפי הסגירה של {dates}. החשבון ב-EODHD לא כולל סריקה של כל הבורסה"
         if markets and not any(m["ok"] for m in markets.values()):
             raise SourceError(". ".join(m["text"] for m in markets.values()))
         by = {i["ticker"]: i for i in items}
@@ -474,7 +493,8 @@ class Service:
         for i in items:
             risk(i)
 
-        broke = [i for i in items if i["kind"] in ("confirmed", "initial")]
+        scan = [i for i in items if not i["held_only"]]   # אחזקות בלבד לא הופכות להמלצות קנייה
+        broke = [i for i in scan if i["kind"] in ("confirmed", "initial")]
         ready = sorted((i for i in broke if not i["veto"] and i["score"] >= st["min_score"]), key=lambda i: -i["score"])
         buys, planned = [], {}
         for i in ready:  # מהחזקה לחלשה. מה שכבר הומלץ בריצה הזו נספר במגבלת הסקטור
@@ -496,12 +516,12 @@ class Service:
             i["signal"] = "נדחתה"
             rejected.append(i)
         rej = {i["ticker"] for i in rejected}
-        pool = [i for i in items if i["ticker"] not in taken | rej and i["kind"] not in ("extended",) and i["price"] >= i["level"] * .85]
+        pool = [i for i in scan if i["ticker"] not in taken | rej and i["kind"] not in ("extended",) and i["price"] >= i["level"] * .85]
         watch = sorted(pool, key=lambda i: (len(i["missing"]), -i["score"]))[:3]
         for i in watch:
             i["signal"] = "למעקב"
             i["trigger"] = E.tick(i["level"], i["market"], down=False) if i["price"] <= i["level"] else i["price"]
-        near = sorted((i for i in items if i["kind"] in ("near", "unverified", "weak")),
+        near = sorted((i for i in scan if i["kind"] in ("near", "unverified", "weak")),
                       key=lambda i: (i["kind"] != "unverified", -i["score"]))  # מעל הרמה ומחכה לנפח: ראשונה
 
         port = []
@@ -810,11 +830,13 @@ class Service:
             n = len(api.symbols())
             if not n:
                 raise SourceError("הספק לא מחזיר ניירות מתל אביב. אל תשלם על מנוי לפני שזה עובד")
+            nums = [h["ticker"] for h in self.s.q("SELECT ticker FROM holdings WHERE market='TA'") if h["ticker"].isdigit()]
+            mine = f" זוהו {len(api.codes(nums))} מתוך {len(nums)} מספרי הנייר שלך." if nums else ""
             h, _ = api.daily(["LUMI"], now)
             if "LUMI" not in h:
                 raise SourceError(f"יש {n} ניירות, אבל אין היסטוריה ללאומי")
             d = h["LUMI"]
-            return f"{n} ניירות מתל אביב. סגירת לאומי ב-{d.index[-1]}: {d.close.iloc[-1]:,.0f}. השווה לאתר הבורסה וודא שזה באגורות"
+            return f"{n} ניירות מתל אביב.{mine} סגירת לאומי ב-{d.index[-1]}: {d.close.iloc[-1]:,.0f}. השווה לאתר הבורסה וודא שזה באגורות"
         t("Alpaca", self.alpaca(), alp)
         t("Finnhub", self.finnhub(), fin)
         t("EODHD", self.eodhd(), eod)

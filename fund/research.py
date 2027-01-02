@@ -52,6 +52,13 @@ class Mailbox:
         self._req("PUT", f"/contents/{name}", json=body)
 
 
+def default_repo():
+    """ב-Railway שם הריפו כבר ידוע, ולכן מספיק להזין את הטוקן."""
+    o, n = (os.environ.get(k, "").strip() for k in ("RAILWAY_GIT_REPO_OWNER", "RAILWAY_GIT_REPO_NAME"))
+    if o and n and not os.environ.get("GITHUB_REPO", "").strip():
+        os.environ["GITHUB_REPO"] = f"{o}/{n}"
+
+
 def from_env():
     repo, tok = (os.environ.get(k, "").strip() for k in ("GITHUB_REPO", "GITHUB_TOKEN"))
     return Mailbox(repo, tok) if repo and tok else None
