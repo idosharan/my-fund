@@ -1,0 +1,21 @@
+{% extends "base.html" %}{% block title %}בינוני{% endblock %}
+{% macro pc(x, d=1) %}<span dir="ltr">{{ ('%.' ~ d ~ 'f')|format(x*100) }}%</span>{% endmacro %}
+{% block body %}<div class="bar"><div><h1>{% if not r %}טווח בינוני{% elif r.candidates|length==1 %}מועמדת אחת לטווח בינוני{% elif r.candidates %}{{ r.candidates|length }} מועמדות לטווח בינוני{% else %}אין כרגע מועמדת לטווח בינוני{% endif %}</h1>
+{% if r %}<p>לפי הסגירה של {{ r.asof }}. מתעדכן אחרי סריקת הבוקר.</p>{% endif %}</div>
+<div>{% if conf %}<form method="post" style="display:inline"><button{% if running %} disabled{% endif %}>{{ 'מעדכן' if running else 'עדכן עכשיו' }}</button></form> {% endif %}<a class="btn quiet" href="{{ url_for('backtest') }}">{{ 'תוצאות המבחן' if conf else 'למבחן' }}</a></div></div>
+{% if not r %}<p>השיטה נבחרת במבחן על נתוני עבר. הרץ אותו פעם אחת, והמועמדות ותיק הדמה יופיעו כאן.</p>{% else %}
+<p class="note">בניסיון. השיטה עוד לא הוכיחה את עצמה על ימים חדשים, והצוות האדום לא בדק את המניות כאן.</p>
+<p><b>{{ ME[conf.method.entry] }}.</b> {{ MX[conf.method.exit] }}{{ ', קונים רק כשהשוק מעל ממוצע 200' if conf.method.regime }}.</p>
+{% if not r.calm %}<p class="note bad">S&amp;P 500 מתחת לממוצע 200, ולכן השיטה לא קונה עכשיו.</p>{% endif %}
+{% set cur='₪' if r.currency=='ILS' else '$' %}
+{% if r.candidates %}<div class="scroll"><table><tr><th>נייר<th>סקטור<th>מחיר<th>חזקה יותר מ-<th>STL אם תקנה<th>כמות מרבית<th>הערות</tr>
+{% for i in r.candidates %}<tr><td><b>{{ i.ticker }}</b><td>{{ i.sector or 'לא ידוע' }}<td>{{ i.price|fmt }} $<td>{{ pc([i.rs,0.99]|min,0) }} מהמניות<td><code>{{ i.stl.text if i.stl else '' }}</code><td>{% if i.veto %}לא לקנות{% elif i.qty %}{{ i.qty }}, בעלות {{ i.cost|fmt }} {{ cur }}{% else %}לא חושבה{% endif %}<td class="small">{% if i.veto %}<span class="down">{{ i.veto }}</span>{% endif %}{{ i.notes|join('. ') }}</tr>{% endfor %}</table></div>
+<p class="small soft">הכמות חושבה לכל מניה בנפרד. אם קונים כמה מאותו סקטור, מגבלת הסקטור חלה על כולן יחד.</p>{% endif %}
+{% if r.mine %}<h2>האחזקות שלך לפי השיטה</h2><div class="scroll"><table><tr><th>נייר<th>מצב<th>מחיר</tr>{% for h in r.mine %}<tr><td><b>{{ h.ticker }}</b><td>{% if h.state=='weak' %}<span class="down">נחלשה, השיטה הייתה מוכרת</span>{% elif h.state=='ok' %}<span class="up">המגמה מחזיקה</span>{% else %}לא ברשימת המניות שנבדקות{% endif %}<td>{{ h.price|fmt }}</tr>{% endfor %}</table></div>{% endif %}
+<h2>תיק הדמה</h2><p>{% if r.days %}{{ r.days }} ימי מסחר מאז {{ conf.freeze }}, אחרי עלויות ובלי כסף אמיתי.{% else %}מתחיל ביום המסחר הבא אחרי {{ conf.freeze }}.{% endif %} השיטה והכללים הוקפאו, והרצה חוזרת של המבחן לא משנה אותם.</p>
+<div class="scroll"><table><tr><th>תיק<th>תשואה<th>ירידה מרבית<th>עסקאות שנסגרו<th>פתוחות</tr>
+{% for k,t in [('medium','טווח בינוני'),('today','הכללים של היום'),('mix','שלוש שיטות, סטופ עולה'),('spy','S&P 500'),('equal','החזקה שווה של כל המניות')] %}{% set x=r.results[k] %}<tr><td><b>{{ t }}</b><td>{{ pc(x.gain) }}<td>{{ pc(x.dd) }}<td>{{ x.n if x.n is defined else '' }}<td>{{ x.open if x.open is defined else '' }}</tr>{% endfor %}</table></div>
+{% if r.buying %}<p>תיק הדמה הבינוני קונה בפתיחה הבאה: {{ r.buying|join(', ') }}.</p>{% endif %}
+{% if r.held %}<h2>מה מוחזק בתיק הדמה הבינוני</h2><div class="scroll"><table><tr><th>נייר<th>נקנתה<th>מחיר קנייה<th>מחיר<th>שינוי<th>סטופ</tr>{% for h in r.held %}<tr><td><b>{{ h.ticker }}</b>{{ ' נמכרת בפתיחה הבאה' if h.selling }}<td>{{ h.since }}<td>{{ h.in|fmt }}<td>{{ h.price|fmt }}<td>{{ pc(h.price/h.in-1) }}<td>{{ h.stop|fmt }}</tr>{% endfor %}</table></div>{% endif %}
+{% for n in r.notes %}<p class="small soft">{{ n }}</p>{% endfor %}{% endif %}{% endblock %}
+{% block js %}<script>{% if running %}setInterval(async()=>{try{if(!(await(await fetch('/backtest/status')).json()).busy)location.reload()}catch(e){}},3000){% endif %}</script>{% endblock %}

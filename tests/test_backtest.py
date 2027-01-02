@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import numpy as np, pandas as pd, pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from fund import backtest as B, engine as E, providers as P, service as S
+from fund import backtest as B, engine as E, medium as M, providers as P, service as S
 from fund.store import DEFAULTS, Store
 
 def fake(n=900, names=40, seed=1, start="2019-06-03"):
@@ -37,6 +37,38 @@ def test_no_peeking_at_the_future():
     for x, y in zip(out[0][1], out[1][1]): assert np.array_equal(x, y)
     p = B.panel(a); f = B.features(p); long = B.simulate(p, f, list(range(40)), "all", "trail", False, 252, 900, DEFAULTS)[0]
     short = B.simulate(p, f, list(range(40)), "all", "trail", False, 252, cut, DEFAULTS)[0]; assert np.allclose(long[:cut - 252 - 0], short)
+
+def test_medium_no_peeking():
+    a, b = fake(names=60), fake(names=60); cut = 700; sec = [f"s{i % 6}" for i in range(60)]; out = []
+    for t in b: b[t]["x"][cut:] *= np.float32(2 if t < "A30" else .5)
+    for bars in (a, b):
+        p = B.panel(bars); f = M.features(p, sec)
+        out.append([B.trade(p, sec, M.rules(f, e, x, g), 252, cut, DEFAULTS) for e in M.ENTRIES for x in M.EXITS for g in (False, True)])
+    for x, y in zip(*out): assert np.array_equal(x[0], y[0]) and x[1] == y[1]
+    assert sum(len(x[1]) for x in out[0]) > 100
+
+def test_medium_picks_planted_leaders():
+    """סקטור אחד שעולה בעקביות: השיטות צריכות למצוא אותו."""
+    bars = fake(names=60, seed=5); up = np.exp(np.arange(900) * .002)[:, None]
+    for i in range(0, 60, 6): bars[f"A{i:02d}"]["x"][:, :4] *= up.astype(np.float32)
+    p = B.panel(bars); sec = [f"s{i % 6}" for i in range(60)]; f = M.features(p, sec)
+    for e in ("high", "momentum", "sectors"):
+        hit = np.nonzero(f["sig"][e][500:])[1]; assert len(hit) > 20 and np.mean(hit % 6 == 0) > .6, e
+    rep = np.nanmean(f["rs"][600:, ::6]); assert rep > .8
+
+def test_paper_is_replay_of_same_code():
+    """תיק הדמה: לא קונה ביום ההקפאה, ולא משתנה בדיעבד כשמתווספים ימים."""
+    bars = fake(names=60, seed=7); sec = {f"A{i:02d}": f"s{i % 6}" for i in range(60)}; d = bars["SPY"]["d"]
+    conf = {"freeze": str(d[500]), "method": {"entry": "momentum", "exit": "weak", "regime": False}, "settings": DEFAULTS, "sectors": sec}
+    cut = lambda n: {t: {"d": x["d"][:n], "x": x["x"][:n]} for t, x in bars.items()}
+    r0 = M.paper(cut(501), conf); assert r0["days"] == 0 and r0["results"]["medium"]["gain"] == 0 and not r0["held"]
+    r1, r2 = M.paper(cut(560), conf), M.paper(cut(600), conf); assert r1["days"] == 59 and r1["held"] and all(h["since"] > conf["freeze"] for h in r1["held"])
+    p = B.panel(cut(600)); s = [sec[t] for t in p["names"]]; f = M.features(p, s, DEFAULTS["min_turnover_usd"])
+    cv = B.trade(p, s, M.rules(f, "momentum", "weak", False), 500, 600, DEFAULTS)[0]; assert cv[-1] - 1 == pytest.approx(r2["results"]["medium"]["gain"]) and cv[59] - 1 == pytest.approx(r1["results"]["medium"]["gain"])
+    assert r2["results"]["spy"]["gain"] == pytest.approx(p["spy"][-1] / p["spy"][500] - 1)
+
+def test_yearly():
+    y = M.yearly(["2020-01-02", "2020-12-31", "2021-12-31"], np.array([1.1, 1.2, .6])); assert y["2020"] == pytest.approx(.2) and y["2021"] == pytest.approx(-.5)
 
 def one(o, h, l, c, exit_, cost=0.0):
     n = len(c); A = lambda x: np.array(x, np.float32).reshape(n, 1); sig = np.zeros((n, 1), bool); sig[0] = True
@@ -78,7 +110,14 @@ def test_full_run_through_app(tmp_path, monkeypatch):
     assert "הרץ את המבחן" in c.get("/backtest").text
     a.svc.backtest(datetime(2026, 1, 3, tzinfo=timezone.utc)); r, err = a.svc.bt_report(); assert not err, err
     assert len(r["grid"]) == 24 and len(r["picks"]) == 4 and r["stocks"] == 30 and r["test"][0] >= "2023" > r["dev"][1]
-    assert all(q["adjustment"] == "all" and q["end"] == "2026-01-01" for q in calls)
+    assert len(r["medium"]["grid"]) == 20 and r["medium"]["best"]["edge"] == max(x["edge"] for x in r["medium"]["grid"])
+    rep, conf = a.svc.medium_report(); assert conf["freeze"] == r["test"][1] and rep["days"] == 0 and rep["asof"] == conf["freeze"]
+    st.x("INSERT INTO holdings(ticker,market,qty) VALUES('A01','US',5)"); st.save_settings({"equity": 50000.0, "currency": "USD"})
+    monkeypatch.setattr(a.svc, "fx", lambda n: 3.5); a.svc.medium_update(datetime(2026, 1, 3, tzinfo=timezone.utc)); rep, c2 = a.svc.medium_report()
+    assert c2 == conf and rep["mine"][0]["state"] in ("ok", "weak")
+    for i in rep["candidates"]: assert i["stop"] == pytest.approx(i["price"] - 3 * i["atr"], abs=.02) and (i["veto"] or i["qty"] * (i["price"] - i["stop"]) <= 500.01)
+    m = c.get("/medium").text; assert "תיק הדמה" in m and "A01" in m
+    assert all(q["adjustment"] == "all" and q["end"] in ("2026-01-01", "2026-01-02") for q in calls if q and "symbols" in q)
     h = c.get("/backtest").text; assert "החזקה שווה" in h and "{{" not in h
     n = len(calls); a.svc.backtest(datetime(2026, 1, 3, tzinfo=timezone.utc)); assert len(calls) == n          # פעם שנייה מהדיסק
     assert a.svc.bt_report()[0]["grid"] == r["grid"]

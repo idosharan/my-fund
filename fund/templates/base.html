@@ -4,7 +4,7 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Hebrew:wght@400;600&display=swap">
 <link rel="stylesheet" href="{{ url_for('static',filename='style.css') }}">
 <header><div><b>הקרן של אובי-וואן</b>{% block nav %}<nav>
-{% for p,t in [('today','היום'),('watch','מעקב'),('portfolio','התיק שלי'),('history','היסטוריה'),('backtest','מבחן'),('settings','הגדרות')] %}<a href="{{ url_for(p) }}"{% if page==p %} aria-current="page"{% endif %}>{{ t }}</a>{% endfor %}</nav>{% endblock %}</div></header>
+{% for p,t in [('today','היום'),('medium','בינוני'),('watch','מעקב'),('portfolio','התיק שלי'),('history','היסטוריה'),('settings','הגדרות')] %}<a href="{{ url_for(p) }}"{% if page==p %} aria-current="page"{% endif %}>{{ t }}</a>{% endfor %}</nav>{% endblock %}</div></header>
 <main>{% if demo %}<p class="note">מצב דמו: כל הניירות והמחירים כאן מומצאים. אין לקנות לפיהם.</p>{% endif %}
 {% if no_disk %}<p class="note bad">אין דיסק מחובר, ולכן האחזקות, היומן וההגדרות יימחקו בהפעלה הבאה. ב-Railway: לחץ לחיצה ימנית על הלוח, בחר Volume, חבר לשירות והזן /data.</p>{% endif %}
 {% for c,m in get_flashed_messages(with_categories=true) %}<p class="note {{ c }}" role="status">{{ m }}</p>{% endfor %}

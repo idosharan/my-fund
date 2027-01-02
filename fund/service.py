@@ -5,6 +5,7 @@ import numpy as np
 import requests
 from . import backtest as BT
 from . import engine as E
+from . import medium as M
 from . import providers as P
 from . import research as RS
 from .providers import IL, NY, SourceError
@@ -33,6 +34,76 @@ class Service:
         if self.bt_file("running").exists():
             self.bt_file("running").unlink()
             self.bt_fail("השרת הופעל מחדש באמצע המבחן. אם זה חוזר, כנראה נגמר לו הזיכרון")
+
+    # --- טווח בינוני ותיק הדמה
+    def freeze_paper(self, out, sectors, st):
+        """נקבע פעם אחת. הרצה חוזרת של המבחן לא מחליפה שיטה באמצע, אחרת תיק הדמה לא מוכיח כלום."""
+        f = self.s.dir / "paper.json"
+        if f.exists():
+            return
+        b = out["medium"]["best"]
+        keep = ("risk_pct", "max_position_pct", "max_sector_pct", "stop_atr", "min_score", "max_buys", "min_turnover_usd")
+        f.write_text(json.dumps({"freeze": out["test"][1], "method": {k: b[k] for k in ("entry", "exit", "regime")},
+                                 "settings": {k: st[k] for k in keep}, "sectors": sectors}, ensure_ascii=False), "utf-8")
+
+    def medium_report(self):
+        f, c = self.s.dir / "paper-report.json", self.s.dir / "paper.json"
+        return json.loads(f.read_text("utf-8")) if f.exists() else None, json.loads(c.read_text("utf-8")) if c.exists() else None
+
+    def medium_update(self, now=None):
+        """אחרי סריקת הבוקר: מועמדות לפי הסגירה האחרונה, לפני שהמסחר בארה"ב נפתח."""
+        if self.demo or not (self.s.dir / "paper.json").exists() or not self.bt_busy.acquire(blocking=False):
+            return
+        try:
+            rep = self._medium(now or datetime.now(timezone.utc), lambda t: None)
+            if rep["candidates"] or rep["buying"]:
+                self.notify("טווח בינוני, בניסיון: " + ", ".join(i["ticker"] for i in rep["candidates"]) + "\nפרטים ו-STL באפליקציה. מחקר אוטומטי, לא ייעוץ השקעות.")
+        except (SourceError, ValueError) as e:
+            log.warning("medium: %s", e)
+        except Exception:
+            log.exception("medium")
+        finally:
+            BT.free_memory()
+            self.bt_busy.release()
+
+    def _medium(self, now, say):
+        api = self.alpaca()
+        if not api:
+            raise SourceError("חסר מפתח Alpaca")
+        conf = json.loads((self.s.dir / "paper.json").read_text("utf-8"))
+        say("מעדכן את תיק הדמה")
+        start = (datetime.fromisoformat(conf["freeze"]) - timedelta(days=420)).date().isoformat()
+        bars = BT.load(api, ["SPY", *conf["sectors"]], self.s.dir / "cache", now, say, start, "recent")
+        if "SPY" not in bars:
+            raise SourceError("לא התקבלה היסטוריה של SPY")
+        rep = M.paper(bars, conf)
+        st, notes, state = self.s.settings(), [], rep.pop("state")
+        rate = self.rate("US", st["currency"], self.fx(notes))
+        earn = {}
+        if self.finnhub():
+            try:
+                earn = self.finnhub().earnings(now)
+            except SourceError as e:
+                notes.append(f"תאריכי דוחות לא נבדקו: {e}")
+        value, sector, mine = {}, {}, []
+        for h in self.s.q("SELECT * FROM holdings WHERE market='US' ORDER BY ticker"):
+            x = state.get(h["ticker"])
+            mine.append({"ticker": h["ticker"], "state": None if not x else "weak" if x["weak"] else "ok", "price": x and x["price"]})
+            if x and rate:
+                value[h["ticker"]] = x["price"] * h["qty"] * rate
+                k = conf["sectors"].get(h["ticker"])
+                sector[k] = sector.get(k, 0) + value[h["ticker"]]
+        peak = self.s.q("SELECT MAX(equity) p FROM equity_log WHERE demo=0")[0]["p"] or 0
+        down = max(0.0, 1 - st["equity"] / peak) if peak and st["equity"] > 0 else 0.0
+        for i in rep["candidates"]:
+            e = earn.get(i["ticker"])
+            r = E.size_and_stl(i["ticker"], "US", i["price"], i["atr"], {**st, "stop_atr": M.STOP_ATR}, rate, {
+                "drawdown": down, "held_value": value.get(i["ticker"], 0), "sector_value": sector.get(i["sector"], 0), "sector_known": bool(i["sector"]),
+                "earnings_days": int(np.busday_count(now.astimezone(NY).date(), e)) if e else None, "earnings_known": bool(earn)})
+            i.update({k: r.get(k) for k in ("stop", "qty", "cost", "max_loss", "stl", "veto", "notes")})
+        rep.update(at=now_iso(), notes=notes, mine=mine, currency=st["currency"])
+        (self.s.dir / "paper-report.json").write_text(json.dumps(rep, ensure_ascii=False, default=str), "utf-8")
+        return rep
 
     # --- המבחן על נתוני עבר
     def bt_file(self, name):
@@ -68,6 +139,9 @@ class Service:
             out = BT.run(bars, {t: i["sector"] for t, i in uni.items()}, st, say)
             out.update(at=now_iso(), notes=notes, rules={k: st[k] for k in ("risk_pct", "max_position_pct", "max_sector_pct", "stop_atr", "min_score", "max_buys")})
             self.bt_file("result.json").write_text(json.dumps(out, ensure_ascii=False, default=str), "utf-8")
+            bars = None
+            self.freeze_paper(out, {t: i["sector"] for t, i in uni.items()}, st)
+            self._medium(now, say)
         except (SourceError, ValueError) as e:
             log.exception("backtest")
             self.bt_fail(str(e) if isinstance(e, SourceError) or "נתונים" in str(e) else "שגיאה פנימית (ValueError)")
@@ -606,6 +680,8 @@ class Service:
                     done = {x for x in done if x[:10] >= k[:10]} | {k}
                     f.write_text(json.dumps(sorted(done)))
                     self.run(kind)
+                    if kind == "scan":
+                        self.medium_update()
             except Exception:
                 log.exception("scheduler")
 

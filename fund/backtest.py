@@ -67,14 +67,24 @@ def features(p, floor=0.0):
             "calm": (spy > spy.rolling(200).mean()).to_numpy()}
 
 
-def simulate(p, f, sec, entry, exit_, regime, a, b, s, cost=COST):
-    """אות בסגירה של t, ביצוע בפתיחה של t+1. סטופ ויעד באותו יום: מניחים שהסטופ קרה קודם."""
-    O, H, L, C, atr = p["o"], p["h"], p["l"], p["c"], f["atr"]
+def rules(f, entry, exit_, regime, s):
     sig = f[entry] if entry != "all" else f["breakout"] | f["pullback"] | f["leader"]
+    key = f["rs"]
     if entry == "breakout":
         sig, key = sig & (f["score"] >= s["min_score"]), f["score"] + f["rs"]
-    else:
-        key = f["rs"]
+    return {"sig": sig, "key": key, "atr": f["atr"], "calm": f["calm"] if regime else None, "stop_atr": s["stop_atr"],
+            "trail": None if exit_ == "target" else TRAIL_ATR, "target": exit_ == "target",
+            "stuck": TIME_DAYS if exit_ == "trail_time" else None, "weak": None}
+
+
+def simulate(p, f, sec, entry, exit_, regime, a, b, s, cost=COST):
+    return trade(p, sec, rules(f, entry, exit_, regime, s), a, b, s, cost)
+
+
+def trade(p, sec, r, a, b, s, cost=COST, state=None):
+    """אות בסגירה של t, ביצוע בפתיחה של t+1. סטופ ויעד באותו יום: מניחים שהסטופ קרה קודם.
+    state: אם ניתן, מתמלא במצב התיק בסוף, כולל מה שממתין לפתיחה הבאה."""
+    O, H, L, C, atr, sig, key = p["o"], p["h"], p["l"], p["c"], r["atr"], r["sig"], r["key"]
     cash, held, curve, trades, queue, late = 1.0, {}, [], [], [], []
     eq, invested = 1.0, 0.0
 
@@ -91,7 +101,7 @@ def simulate(p, f, sec, entry, exit_, regime, a, b, s, cost=COST):
                 close(j, held[j]["last"] if np.isnan(px) else px, t)
         for j, ref, stop, risk, n, want in queue:
             px = float(O[t, j])
-            if np.isnan(px) or px <= stop or (exit_ == "target" and px >= ref + 2 * risk):
+            if np.isnan(px) or px <= stop or (r["target"] and px >= ref + 2 * risk):
                 continue
             n = min(n, max(cash, 0) / (px * (1 + cost)))
             if n * px < .002 * eq:
@@ -103,7 +113,7 @@ def simulate(p, f, sec, entry, exit_, regime, a, b, s, cost=COST):
             x, o = held[j], float(O[t, j])
             if L[t, j] <= x["stop"]:
                 close(j, min(o, x["stop"]), t)
-            elif exit_ == "target" and H[t, j] >= x["goal"]:
+            elif r["target"] and H[t, j] >= x["goal"]:
                 close(j, max(o, x["goal"]), t)
         stock = 0.0
         for j, x in held.items():
@@ -112,16 +122,16 @@ def simulate(p, f, sec, entry, exit_, regime, a, b, s, cost=COST):
                 c = x.get("last", x["in"])
             x["last"] = c
             stock += x["n"] * c
-            if exit_ != "target":
+            if r["trail"]:
                 x["top"] = max(x["top"], c)
                 if atr[t, j] > 0:
-                    x["stop"] = max(x["stop"], x["top"] - TRAIL_ATR * float(atr[t, j]))
-                if exit_ == "trail_time" and t - x["day"] >= TIME_DAYS and c < x["in"] + x["risk"]:
-                    late.append(j)
+                    x["stop"] = max(x["stop"], x["top"] - r["trail"] * float(atr[t, j]))
+            if (r["stuck"] and t - x["day"] >= r["stuck"] and c < x["in"] + x["risk"]) or (r["weak"] is not None and r["weak"][t, j]):
+                late.append(j)
         eq = cash + stock
         curve.append(eq)
         invested += stock / eq
-        if t + 1 >= b or (regime and not f["calm"][t]):
+        if (t + 1 >= b and state is None) or (r["calm"] is not None and not r["calm"][t]):
             continue
         cand = np.flatnonzero(sig[t])
         if not len(cand):
@@ -136,13 +146,15 @@ def simulate(p, f, sec, entry, exit_, regime, a, b, s, cost=COST):
             if j in held:
                 continue
             c = float(C[t, j])
-            risk = s["stop_atr"] * float(atr[t, j])
+            risk = r["stop_atr"] * float(atr[t, j])
             room = eq * s["max_sector_pct"] / 100 - by.get(sec[j], 0)
             n = min(eq * s["risk_pct"] / 100 / risk, eq * s["max_position_pct"] / 100 / c, max(room, 0) / c)
             if risk >= c or n * c < .002 * eq:
                 continue
             queue.append((j, c, c - risk, risk, n, n * c))
             by[sec[j]] = by.get(sec[j], 0) + n * c
+    if state is not None:
+        state.update(held=held, queue=queue, late=late, cash=cash)
     return np.array(curve), trades, invested / max(b - a, 1)
 
 
@@ -211,8 +223,12 @@ def run(bars, sectors, s, say=lambda t: None):
         r["passed"] = not r["why"]
         r["double_cost"] = stats(*simulate(p, f, sec, e, r["exit"], r["regime"], mid, T, s, cost=2 * COST))["cagr"]
         picks.append(r)
+    del f
+    gc.collect()
+    from . import medium as M
+    medium = M.research(p, sec, s, spans["test"], bench["test"], say)
     now = next(r for r in grid if (r["entry"], r["exit"], r["regime"]) == ("breakout", "target", False))
-    return {"bench": bench, "grid": grid, "picks": picks, "now": now, "stocks": len(p["names"]),
+    return {"bench": bench, "grid": grid, "picks": picks, "now": now, "medium": medium, "stocks": len(p["names"]),
             "dev": [str(p["dates"][i]) for i in (WARMUP, mid - 1)], "test": [str(p["dates"][i]) for i in (mid, -1)],
             "cost": COST, "trail": TRAIL_ATR, "time_days": TIME_DAYS}
 
@@ -227,18 +243,18 @@ def free_memory():
             pass
 
 
-def load(api, tickers, cache, now, say):
+def load(api, tickers, cache, now, say, start=START, tag="history"):
     """מוריד פעם ביום ושומר. קובץ קודם נמחק כדי לא למלא את הדיסק."""
     day = now.date().isoformat()
-    f = cache / f"history-{day}.npz"
+    f = cache / f"{tag}-{day}.npz"
     if f.exists():
         z = np.load(f)
         names, ends, d, x = z["names"], z["ends"], z["d"], z["x"]
         return {str(t): {"d": d[a:b], "x": x[a:b]} for t, a, b in zip(names, [0, *ends[:-1]], ends)}
-    bars = api.history(tickers, START, now, lambda i, n: say(f"מוריד היסטוריה: {i} מתוך {n} ניירות"))
-    for old in cache.glob("history-*"):
+    bars = api.history(tickers, start, now, lambda i, n: say(f"מוריד היסטוריה: {i} מתוך {n} ניירות"))
+    for old in cache.glob(f"{tag}-*"):
         old.unlink()
-    tmp = cache / "history-tmp.npz"
+    tmp = cache / f"{tag}-tmp.npz"
     np.savez(tmp, names=np.array(list(bars)), ends=np.cumsum([len(b["d"]) for b in bars.values()]),
              d=np.concatenate([b["d"] for b in bars.values()]), x=np.concatenate([b["x"] for b in bars.values()]))
     tmp.replace(f)

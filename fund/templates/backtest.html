@@ -2,14 +2,24 @@
 {% macro pc(x, d=1) %}<span dir="ltr">{{ ('%.' ~ d ~ 'f')|format(x*100) }}%</span>{% endmacro %}
 {% macro how(x) %}{{ X[x.exit] }}{{ ', קונים רק כשהשוק מעל ממוצע 200' if x.regime }}{% endmacro %}
 {% macro row(name, a, b, strong=false) %}<tr><td>{% if strong %}<b>{{ name }}</b>{% else %}{{ name }}{% endif %}<td>{{ pc(b.cagr) }}<td>{{ pc(b.dd) }}<td><span dir="ltr">{{ '%.2f'|format(b.sharpe) }}</span><td>{{ pc(a.cagr) }}<td>{{ pc(a.dd) }}</tr>{% endmacro %}
-{% block body %}<div class="bar"><div><h1>{% if r and not running %}{% set ok = r.picks|selectattr('passed')|list %}{{ 'אף שיטה לא עברה את המבחן' if not ok else ('שיטה אחת עברה את המבחן' if ok|length==1 else '%d שיטות עברו את המבחן'|format(ok|length)) }}{% else %}מבחן על נתוני עבר{% endif %}</h1>
+{% block body %}<div class="bar"><div><h1>{% if r and not running %}{% set ok = r.picks|selectattr('passed')|list + ([r.medium.best] if r.medium and r.medium.best.passed else []) %}{{ 'אף שיטה לא עברה את המבחן' if not ok else ('שיטה אחת עברה את המבחן' if ok|length==1 else '%d שיטות עברו את המבחן'|format(ok|length)) }}{% else %}מבחן על נתוני עבר{% endif %}</h1>
 <p>האם הכללים היו מנצחים החזקה פשוטה של S&amp;P 500, אחרי עלויות?</p></div>
 <form method="post"><button{% if running %} disabled{% endif %}>{{ 'הרץ שוב' if r else 'הרץ את המבחן' }}</button></form></div>
 {% if running %}<p class="note" role="status"><span id="st">{{ text or 'מתחיל' }}</span>. זה יכול לקחת כמה דקות, ואפשר לצאת מהעמוד ולחזור.</p>{% endif %}
 {% if err and not running %}<p class="note bad">המבחן נכשל: {{ err }}</p>{% endif %}
 {% if r and not running %}
 {% for n in r.notes %}<p class="note">{{ n }}</p>{% endfor %}
-<h2>התוצאה</h2><p>לכל שיטה נבחרו דרך המכירה וסינון השוק לפי {{ r.dev[0][:4] }} עד {{ r.dev[1][:4] }} בלבד. השיפוט הוא לפי {{ r.test[0][:4] }} עד {{ r.test[1][:4] }}, שנים שלא השתתפו בבחירה.</p>
+{% if r.medium %}{% set b=r.medium.best %}<h2>טווח בינוני: השיטה שנבחרה</h2>
+<article class="rec"><div class="top"><h3>{{ ME[b.entry] }}</h3><span class="{{ 'up' if b.passed else 'down' }}"><b>{{ 'עברה' if b.passed else 'לא עברה' }}</b></span></div>
+<p>{{ MX[b.exit] }}{{ ', קונים רק כשהשוק מעל ממוצע 200' if b.regime }}. סטופ התחלתי: {{ '%g'|format(r.medium.stop) }} ATR.</p>
+<p>{{ r.test[0][:4] }} עד {{ r.test[1][:4] }}: תשואה שנתית {{ pc(b.test.cagr) }}, לעומת {{ pc(r.bench.test.spy.cagr) }} ב-S&amp;P 500. ירידה מרבית {{ pc(b.test.dd) }}, לעומת {{ pc(r.bench.test.spy.dd) }}.</p>
+{% if b.why %}<p>{{ b.why|join('. ') }}.</p>{% endif %}
+<p class="small soft">{{ b.test.n }} עסקאות, {{ pc(b.test.win,0) }} הרוויחו. רווח ממוצע {{ pc(b.test.avg_win) }}, הפסד ממוצע {{ pc(b.test.avg_loss) }}. חצי מהעסקאות נמשכו עד {{ b.test.days|int }} ימי מסחר. בעלויות כפולות: {{ pc(b.double_cost) }} בשנה. בסטופים מעט שונים: בין {{ pc(b.range[0]) }} ל-{{ pc(b.range[1]) }} בשנה.</p></article>
+<div class="scroll"><table><tr><th>שנה<th>השיטה<th>S&amp;P 500<th>החזקה שווה של כל המניות</tr>{% for y in b.years %}<tr><td><b>{{ y[0] }}</b><td>{{ pc(y[1]) }}<td>{{ pc(y[2]) }}<td>{{ pc(y[3]) }}</tr>{% endfor %}</table></div>
+<details><summary>כל {{ r.medium.grid|length }} הצירופים לטווח בינוני</summary><div class="scroll"><table><tr><th>שיטה<th>תשואה שנתית, {{ r.test[0][:4] }} והלאה<th>ירידה מרבית<th>תשואה מול תנודות<th>תשואה שנתית, 2017 עד 2019<th>תשואה שנתית, 2020 עד 2022<th>יתרון בתקופה החלשה</tr>
+{% for x in r.medium.grid|sort(attribute='edge', reverse=true) %}<tr><td>{{ ME[x.entry] }}: {{ MX[x.exit] }}{{ ', עם סינון שוק' if x.regime }}<td>{{ pc(x.test.cagr) }}<td>{{ pc(x.test.dd) }}<td><span dir="ltr">{{ '%.2f'|format(x.test.sharpe) }}</span><td>{{ pc(x.halves[0].cagr) }}<td>{{ pc(x.halves[1].cagr) }}<td><span dir="ltr">{{ '%.2f'|format(x.edge) }}</span></tr>{% endfor %}</table></div></details>
+<p class="small soft">נבחרה השיטה עם היתרון הגדול ביותר מול החזקה שווה בתקופה החלשה שלה, לפי 2017 עד 2022 בלבד. את 2023 והלאה כבר ראינו במבחן הקודם, ולכן ההוכחה היא תיק הדמה ב<a href="{{ url_for('medium') }}">עמוד הבינוני</a>.</p>{% endif %}
+<h2>טווח קצר</h2><p>לכל שיטה נבחרו דרך המכירה וסינון השוק לפי {{ r.dev[0][:4] }} עד {{ r.dev[1][:4] }} בלבד. השיפוט הוא לפי {{ r.test[0][:4] }} עד {{ r.test[1][:4] }}, שנים שלא השתתפו בבחירה.</p>
 {% for x in r.picks %}<article class="rec"><div class="top"><h3>{{ E[x.entry] }}</h3><span class="{{ 'up' if x.passed else 'down' }}"><b>{{ 'עברה' if x.passed else 'לא עברה' }}</b></span></div>
 <p>{{ how(x) }}</p>
 <p>תשואה שנתית {{ pc(x.test.cagr) }}, לעומת {{ pc(r.bench.test.spy.cagr) }} ב-S&amp;P 500. ירידה מרבית {{ pc(x.test.dd) }}, לעומת {{ pc(r.bench.test.spy.dd) }}.</p>
@@ -26,6 +36,6 @@
 <li>"סטופ שעולה" הוא {{ '%g'|format(r.trail) }} ATR מתחת לסגירה הגבוהה מאז הקנייה. "מניה תקועה" היא מניה שאחרי {{ r.time_days }} ימי מסחר לא הרוויחה לפחות את גודל הסיכון.</li>
 <li>תוצאות העבר לא מבטיחות את העתיד. גם שיטה שעברה צריכה תיק דמה לפני כסף אמיתי.</li></ul>
 <p class="small soft">המבחן הסתיים ב-<span data-at="{{ r.at }}">{{ r.at }}</span>. ההמלצות באפליקציה לא משתנות בעקבותיו.</p>
-{% elif not running %}<p>המבחן בודק ארבע שיטות קנייה ושלוש דרכי מכירה על נתונים מ-2016. הוא לא משנה את ההמלצות ולא נוגע בתיק שלך.</p>{% endif %}{% endblock %}
+{% elif not running %}<p>המבחן בודק שיטות לטווח קצר ולטווח בינוני על נתונים מ-2016, ובוחר שיטה בינונית אחת לתיק הדמה. הוא לא משנה את ההמלצות ולא נוגע בתיק שלך.</p>{% endif %}{% endblock %}
 {% block js %}<script>document.querySelectorAll('[data-at]').forEach(e=>e.textContent=new Date(e.dataset.at).toLocaleString('he-IL',{timeZone:'Asia/Jerusalem',dateStyle:'short',timeStyle:'short'}));
 {% if running %}setInterval(async()=>{try{const s=await(await fetch('/backtest/status')).json();if(!s.busy)location.reload();else document.getElementById('st').textContent=s.text||'מתחיל'}catch(e){}},3000){% endif %}</script>{% endblock %}
