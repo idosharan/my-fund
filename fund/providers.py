@@ -151,6 +151,36 @@ class Alpaca:
                     ["open", "high", "low", "close", "volume"]]
         return out, bad
 
+    def history(self, symbols, start, now, progress=lambda i, n: None):
+        """שנים של ימי מסחר, מתואם לפיצולים ולדיבידנדים. נשמר כמערכים קטנים ולא כרשומות, בגלל הזיכרון בשרת."""
+        out, done, symbols = {}, 0, list(symbols)
+        end = (now.astimezone(NY) - timedelta(days=1)).strftime("%Y-%m-%d")  # בלי היום, שאולי עוד לא הסתיים
+        for group in chunks(symbols, 20):
+            size, parts, token = len(group), {}, None
+            while group:
+                q = {"symbols": ",".join(group), "timeframe": "1Day", "start": start, "end": end,
+                     "limit": 10000, "adjustment": "all", "feed": "sip"}
+                if token:
+                    q["page_token"] = token
+                r = http(self.base + "/bars", q, self.h)
+                if r.status_code == 400 and "invalid symbol" in r.text.lower():
+                    hit = [s for s in group if re.search(rf"(?<![A-Z.]){re.escape(s)}(?![A-Z.])", r.text)]
+                    if hit:
+                        group, token, parts = [s for s in group if s not in hit], None, {}
+                        continue
+                j = ok(r, "Alpaca")
+                for s, bs in (j.get("bars") or {}).items():
+                    parts.setdefault(s, []).append((np.array([b["t"][:10] for b in bs], "S10"),
+                                                    np.array([[b["o"], b["h"], b["l"], b["c"], b["v"]] for b in bs], np.float32)))
+                token = j.get("next_page_token")
+                if not token:
+                    break
+            for s, ps in parts.items():
+                out[s] = {"d": np.concatenate([a for a, _ in ps]), "x": np.concatenate([x for _, x in ps])}
+            done += size
+            progress(done, len(symbols))
+        return out
+
     @staticmethod
     def _cut(now):
         return (now - timedelta(minutes=16)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

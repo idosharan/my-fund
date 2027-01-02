@@ -20,7 +20,7 @@
 <div><form method="post" action="{{ url_for('run') }}" style="display:inline"><button{% if busy %} disabled{% endif %}>{{ 'סורק' if busy else 'סרוק עכשיו' }}</button></form> {% if r and not r.failed %}<a class="btn quiet" href="{{ url_for('claude') }}">מחקר עם Claude</a>{% endif %}</div></div>
 {% if busy %}<p class="note" role="status">{{ busy }}. הסריקה הראשונה ביום נמשכת כמה דקות, והדף יתעדכן לבד.</p>{% endif %}
 {% if r and not r.failed %}
-{% for k,m in r.markets.items() %}<p class="{{ 'small soft' if m.ok else 'note bad' }}">{{ 'תל אביב' if k=='TA' else 'ארה"ב' }}: {{ m.text }}</p>{% endfor %}
+{% for k,m in r.markets.items() %}<p class="{{ 'small soft' if m.ok else 'note bad' }}">{% set he = 'תל אביב: ' if k=='TA' else 'ארה"ב: ' %}{{ '' if m.text.startswith(he) else he }}{{ m.text }}</p>{% endfor %}
 <p class="note">{% if r.ai %}הסינון טכני, והמחקר נכתב על ידי Claude ועלול לטעות. בדוק את המקורות לפני החלטה.{% else %}זה סינון טכני בלבד. דוחות, חדשות והצוות האדום לא בדקו את הניירות.{% endif %} היעד הוא פי 2 מהסיכון, לא תחזית.</p>
 {% if f and not f.failed %}<h2>אימות מ-<span data-at="{{ f.at }}">{{ f.at }}</span></h2>{% if f.buys %}{% for i in f.buys %}{{ card(i) }}{% endfor %}{% elif f.breakouts %}{{ brk(f.breakouts) }}{% else %}<p>הבדיקה החוזרת לא מצאה פריצה חדשה.</p>{% endif %}{% endif %}
 {% for i in r.buys %}{{ card(i) }}{% endfor %}

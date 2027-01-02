@@ -4,6 +4,7 @@ from datetime import timedelta
 from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from flask import Flask, abort, flash, jsonify, redirect, render_template, request, send_file, session, url_for
+from fund import backtest as BT
 from fund.engine import fmt
 from fund.service import Service
 from fund.store import ROOT, Store
@@ -175,6 +176,22 @@ def create(store, demo, cloud=False):
     @app.get("/status")
     def status():
         return jsonify(busy=svc.busy.locked(), text=svc.status)
+
+    @app.route("/backtest", methods=["GET", "POST"])
+    def backtest():
+        if request.method == "POST":
+            if svc.bt_busy.locked() or svc.busy.locked():
+                flash("ריצה אחרת פועלת, נסה שוב כשתסתיים", "bad")
+            else:
+                threading.Thread(target=svc.backtest, daemon=True).start()
+                threading.Event().wait(.3)
+            return redirect(url_for("backtest"))
+        r, err = svc.bt_report()
+        return render_template("backtest.html", r=r, err=err, running=svc.bt_busy.locked(), text=svc.bt_status, E=BT.ENTRIES, X=BT.EXITS, page="backtest")
+
+    @app.get("/backtest/status")
+    def backtest_status():
+        return jsonify(busy=svc.bt_busy.locked(), text=svc.bt_status)
 
     @app.post("/stl/<int:rid>")
     def stl(rid):

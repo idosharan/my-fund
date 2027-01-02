@@ -3,6 +3,7 @@ import json, logging, os, threading, time
 from datetime import datetime, timedelta, timezone
 import numpy as np
 import requests
+from . import backtest as BT
 from . import engine as E
 from . import providers as P
 from . import research as RS
@@ -28,6 +29,56 @@ class Service:
         self.stop = threading.Event()
         f = store.dir / "pending.json"
         self.pending = json.loads(f.read_text()) if f.exists() else []
+        self.bt_busy, self.bt_status = threading.Lock(), ""
+        if self.bt_file("running").exists():
+            self.bt_file("running").unlink()
+            self.bt_fail("השרת הופעל מחדש באמצע המבחן. אם זה חוזר, כנראה נגמר לו הזיכרון")
+
+    # --- המבחן על נתוני עבר
+    def bt_file(self, name):
+        return self.s.dir / f"backtest-{name}"
+
+    def bt_fail(self, text):
+        self.bt_file("error.txt").write_text(text, "utf-8")
+
+    def bt_report(self):
+        r, e = self.bt_file("result.json"), self.bt_file("error.txt")
+        return (json.loads(r.read_text("utf-8")) if r.exists() else None, e.read_text("utf-8") if e.exists() else None)
+
+    def backtest(self, now=None):
+        """רץ ברקע. לא משנה המלצות, הגדרות או אחזקות: רק כותב את התוצאה."""
+        if not self.bt_busy.acquire(blocking=False):
+            return
+        now = now or datetime.now(timezone.utc)
+
+        def say(t):
+            self.bt_status = t
+        try:
+            self.bt_file("running").write_text(now_iso())
+            self.bt_file("error.txt").unlink(missing_ok=True)
+            say("מתחיל")
+            api = self.alpaca()
+            if self.demo or not api:
+                raise SourceError("המבחן צריך נתונים אמיתיים ומפתח Alpaca")
+            uni, notes = P.us_universe(self.s.dir / "cache")
+            bars = BT.load(api, ["SPY", *uni], self.s.dir / "cache", now, say)
+            if "SPY" not in bars:
+                raise SourceError("לא התקבלה היסטוריה של SPY")
+            st = self.s.settings()
+            out = BT.run(bars, {t: i["sector"] for t, i in uni.items()}, st, say)
+            out.update(at=now_iso(), notes=notes, rules={k: st[k] for k in ("risk_pct", "max_position_pct", "max_sector_pct", "stop_atr", "min_score", "max_buys")})
+            self.bt_file("result.json").write_text(json.dumps(out, ensure_ascii=False, default=str), "utf-8")
+        except (SourceError, ValueError) as e:
+            log.exception("backtest")
+            self.bt_fail(str(e) if isinstance(e, SourceError) or "נתונים" in str(e) else "שגיאה פנימית (ValueError)")
+        except Exception as e:
+            log.exception("backtest")
+            self.bt_fail(f"שגיאה פנימית ({type(e).__name__})")
+        finally:
+            self.bt_file("running").unlink(missing_ok=True)
+            self.bt_status, bars, out = "", None, None
+            BT.free_memory()
+            self.bt_busy.release()
 
     # --- מקורות
     def alpaca(self):

@@ -1,0 +1,31 @@
+{% extends "base.html" %}{% block title %}מבחן{% endblock %}
+{% macro pc(x, d=1) %}<span dir="ltr">{{ ('%.' ~ d ~ 'f')|format(x*100) }}%</span>{% endmacro %}
+{% macro how(x) %}{{ X[x.exit] }}{{ ', קונים רק כשהשוק מעל ממוצע 200' if x.regime }}{% endmacro %}
+{% macro row(name, a, b, strong=false) %}<tr><td>{% if strong %}<b>{{ name }}</b>{% else %}{{ name }}{% endif %}<td>{{ pc(b.cagr) }}<td>{{ pc(b.dd) }}<td>{{ '%.2f'|format(b.sharpe) }}<td>{{ pc(a.cagr) }}<td>{{ pc(a.dd) }}</tr>{% endmacro %}
+{% block body %}<div class="bar"><div><h1>{% if r and not running %}{% set ok = r.picks|selectattr('passed')|list %}{{ 'אף שיטה לא עברה את המבחן' if not ok else ('שיטה אחת עברה את המבחן' if ok|length==1 else '%d שיטות עברו את המבחן'|format(ok|length)) }}{% else %}מבחן על נתוני עבר{% endif %}</h1>
+<p>האם הכללים היו מנצחים החזקה פשוטה של S&amp;P 500, אחרי עלויות?</p></div>
+<form method="post"><button{% if running %} disabled{% endif %}>{{ 'הרץ שוב' if r else 'הרץ את המבחן' }}</button></form></div>
+{% if running %}<p class="note" role="status"><span id="st">{{ text or 'מתחיל' }}</span>. זה יכול לקחת כמה דקות, ואפשר לצאת מהעמוד ולחזור.</p>{% endif %}
+{% if err and not running %}<p class="note bad">המבחן נכשל: {{ err }}</p>{% endif %}
+{% if r and not running %}
+{% for n in r.notes %}<p class="note">{{ n }}</p>{% endfor %}
+<h2>התוצאה</h2><p>לכל שיטה נבחרו דרך המכירה וסינון השוק לפי {{ r.dev[0][:4] }} עד {{ r.dev[1][:4] }} בלבד. השיפוט הוא לפי {{ r.test[0][:4] }} עד {{ r.test[1][:4] }}, שנים שלא השתתפו בבחירה.</p>
+{% for x in r.picks %}<article class="rec"><div class="top"><h3>{{ E[x.entry] }}</h3><span class="{{ 'up' if x.passed else 'down' }}"><b>{{ 'עברה' if x.passed else 'לא עברה' }}</b></span></div>
+<p>{{ how(x) }}</p>
+<p>תשואה שנתית {{ pc(x.test.cagr) }}, לעומת {{ pc(r.bench.test.spy.cagr) }} ב-S&amp;P 500. ירידה מרבית {{ pc(x.test.dd) }}, לעומת {{ pc(r.bench.test.spy.dd) }}.</p>
+{% if x.why %}<p>{{ x.why|join('. ') }}.</p>{% endif %}
+<p class="small soft">{{ x.test.n }} עסקאות, {{ pc(x.test.win,0) }} הרוויחו. רווח ממוצע {{ pc(x.test.avg_win) }}, הפסד ממוצע {{ pc(x.test.avg_loss) }}. חצי מהעסקאות נמשכו עד {{ x.test.days|int }} ימי מסחר. {{ pc(x.test.exposure,0) }} מהכסף היה מושקע בממוצע. אם העלויות כפולות: {{ pc(x.double_cost) }} בשנה.</p></article>{% endfor %}
+<h2>השוואה</h2><div class="scroll"><table><tr><th>שיטה<th>תשואה שנתית, מבחן<th>ירידה מרבית, מבחן<th>תשואה מול תנודות<th>תשואה שנתית, בחירה<th>ירידה מרבית, בחירה</tr>
+{{ row('S&P 500', r.bench.dev.spy, r.bench.test.spy, true) }}{{ row('החזקה שווה של כל המניות', r.bench.dev.equal, r.bench.test.equal, true) }}{{ row('הכללים של היום', r.now.dev, r.now.test, true) }}
+{% for x in r.picks %}{{ row(E[x.entry], x.dev, x.test) }}{% endfor %}</table></div>
+<details><summary>כל {{ r.grid|length }} הצירופים שנבדקו</summary><div class="scroll"><table><tr><th>שיטה<th>תשואה שנתית, מבחן<th>ירידה מרבית, מבחן<th>תשואה מול תנודות<th>תשואה שנתית, בחירה<th>ירידה מרבית, בחירה</tr>
+{% for x in r.grid %}{{ row(E[x.entry] ~ ': ' ~ how(x), x.dev, x.test) }}{% endfor %}</table></div></details>
+<h2>מה המבחן לא יודע</h2><ul class="notes"><li>נבדקו {{ r.stocks }} מניות שנמצאות במדדים היום. חברות שקרסו או יצאו מהמדד חסרות, ולכן התוצאות נראות טובות מהמציאות. ההשוואה להחזקה שווה של אותן מניות מקזזת רק חלק מזה.</li>
+<li>עלויות: {{ pc(r.cost, 2) }} בכל קנייה ובכל מכירה. בלי מס ובלי דמי המרת מטבע.</li>
+<li>לא נבדקו: סינון לפני דוחות, עצירת קניות כשהתיק יורד, הצוות האדום, קרנות סל, תל אביב ומסחר באמצע היום. קונים כאן בפתיחה שאחרי האות.</li>
+<li>"סטופ שעולה" הוא {{ '%g'|format(r.trail) }} ATR מתחת לסגירה הגבוהה מאז הקנייה. "מניה תקועה" היא מניה שאחרי {{ r.time_days }} ימי מסחר לא הרוויחה לפחות את גודל הסיכון.</li>
+<li>תוצאות העבר לא מבטיחות את העתיד. גם שיטה שעברה צריכה תיק דמה לפני כסף אמיתי.</li></ul>
+<p class="small soft">המבחן הסתיים ב-<span data-at="{{ r.at }}">{{ r.at }}</span>. ההמלצות באפליקציה לא משתנות בעקבותיו.</p>
+{% elif not running %}<p>המבחן בודק ארבע שיטות קנייה ושלוש דרכי מכירה על נתונים מ-2016. הוא לא משנה את ההמלצות ולא נוגע בתיק שלך.</p>{% endif %}{% endblock %}
+{% block js %}<script>document.querySelectorAll('[data-at]').forEach(e=>e.textContent=new Date(e.dataset.at).toLocaleString('he-IL',{timeZone:'Asia/Jerusalem',dateStyle:'short',timeStyle:'short'}));
+{% if running %}setInterval(async()=>{try{const s=await(await fetch('/backtest/status')).json();if(!s.busy)location.reload();else document.getElementById('st').textContent=s.text||'מתחיל'}catch(e){}},3000){% endif %}</script>{% endblock %}
